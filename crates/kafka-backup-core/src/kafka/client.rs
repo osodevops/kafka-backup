@@ -72,6 +72,12 @@ pub struct KafkaClient {
 
     /// Number of live KIP-368 re-auth tasks for this client.
     pub(super) live_reauth_tasks: Arc<AtomicUsize>,
+
+    /// The `(min, max)` version of every API the connected broker advertises
+    /// (ApiVersions, sent on every connect). A request is sent at the lower
+    /// of the built-in version and the broker's maximum; empty until the
+    /// first connect.
+    broker_versions: Arc<std::sync::Mutex<HashMap<i16, (i16, i16)>>>,
 }
 
 /// Coordinator node id -> (address, client).
@@ -159,6 +165,7 @@ impl KafkaClient {
             connection_generation: Arc::new(AtomicU64::new(0)),
             reauth_timing: ReauthTiming::DEFAULT,
             live_reauth_tasks: Arc::new(AtomicUsize::new(0)),
+            broker_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -234,15 +241,16 @@ impl KafkaClient {
                     let generation = self.next_generation();
                     let mut conn = self.connection.lock().await;
                     *conn = Some(BrokerConnection::new(stream, generation));
+                    drop(conn);
 
                     // Perform SASL authentication if configured
                     if self.config.security.security_protocol == SecurityProtocol::SaslPlaintext
                         || self.config.security.security_protocol == SecurityProtocol::SaslSsl
                     {
-                        drop(conn);
                         self.authenticate(server, generation).await?;
                     }
 
+                    self.negotiate_api_versions(server).await?;
                     debug!("Connected to Kafka broker: {}", server);
                     return Ok(());
                 }
@@ -682,6 +690,7 @@ impl KafkaClient {
                     let generation = self.next_generation();
                     let mut conn = self.connection.lock().await;
                     *conn = Some(BrokerConnection::new(stream, generation));
+                    drop(conn);
 
                     // Re-authenticate if needed. `authenticate` routes through
                     // `send_request`, but `can_retry` is false for
@@ -692,10 +701,10 @@ impl KafkaClient {
                     if self.config.security.security_protocol == SecurityProtocol::SaslPlaintext
                         || self.config.security.security_protocol == SecurityProtocol::SaslSsl
                     {
-                        drop(conn);
                         Box::pin(self.authenticate(server, generation)).await?;
                     }
 
+                    self.negotiate_api_versions(server).await?;
                     debug!("Reconnected to Kafka broker: {}", server);
                     return Ok(());
                 }
@@ -755,10 +764,86 @@ impl KafkaClient {
         self.get_api_version(ApiKey::Produce)
     }
 
+    /// Ask the broker which versions it takes (ApiVersions)
+    /// and remember the maximum of every API, so no request is sent above it.
+    /// Called on every connect and reconnect, after SASL. A broker answering
+    /// with an error code keeps the built-in versions.
+    async fn negotiate_api_versions(&self, server: &str) -> Result<()> {
+        use kafka_protocol::messages::{ApiVersionsRequest, ApiVersionsResponse};
+        let request = ApiVersionsRequest::default()
+            .with_client_software_name(StrBytes::from_static_str("kafka-backup"))
+            .with_client_software_version(StrBytes::from_static_str(env!("CARGO_PKG_VERSION")));
+        let buf = self.encode_request(ApiKey::ApiVersions, &request)?;
+        let response = self
+            .send_raw_request::<ApiVersionsResponse>(ApiKey::ApiVersions, &buf)
+            .await?;
+        if response.error_code != 0 {
+            warn!(
+                "ApiVersions on {} returned error code {}; using the built-in request versions",
+                server, response.error_code
+            );
+            return Ok(());
+        }
+        let advertised: HashMap<i16, (i16, i16)> = response
+            .api_keys
+            .iter()
+            .map(|api| (api.api_key, (api.min_version, api.max_version)))
+            .collect();
+        // The built-in version is the highest this client speaks. A broker
+        // whose minimum is above it shares no version with the client: the
+        // request cannot work, and the broker answers it by closing the
+        // connection. Say so here, where the cause is known.
+        for api_key in NEGOTIATED_APIS {
+            let builtin = self.builtin_api_version(api_key);
+            if let Some(&(min, max)) = advertised.get(&(api_key as i16)) {
+                if builtin < min {
+                    warn!(
+                        "Broker {} takes {:?} v{}..v{} and this client sends at most v{}: \
+                         no common version, {:?} requests to it will fail",
+                        server, api_key, min, max, builtin, api_key
+                    );
+                }
+            }
+        }
+        *self
+            .broker_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = advertised;
+        debug!(
+            "Broker {} API versions negotiated: Produce v{}, Fetch v{}, Metadata v{}",
+            server,
+            self.get_api_version(ApiKey::Produce),
+            self.get_api_version(ApiKey::Fetch),
+            self.get_api_version(ApiKey::Metadata)
+        );
+        Ok(())
+    }
+
     fn get_api_version(&self, api_key: ApiKey) -> i16 {
+        // An explicit connection.produce_api_version wins;
+        // ApiVersions itself is never lowered.
+        if matches!(api_key, ApiKey::ApiVersions)
+            || (matches!(api_key, ApiKey::Produce)
+                && self.config.connection.produce_api_version.is_some())
+        {
+            return self.builtin_api_version(api_key);
+        }
+        let builtin = self.builtin_api_version(api_key);
+        let advertised = self
+            .broker_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(api_key as i16))
+            .copied();
+        negotiated_version(builtin, advertised)
+    }
+
+    /// The highest version of `api_key` this client speaks.
+    fn builtin_api_version(&self, api_key: ApiKey) -> i16 {
         // Use reasonable default versions that are widely supported
         match api_key {
-            ApiKey::Metadata => 9,
+            // V12 returns the topic ID (v10+).
+            ApiKey::Metadata => 12,
             ApiKey::Fetch => 11,
             ApiKey::Produce => self.config.connection.produce_api_version.unwrap_or(8),
             ApiKey::SaslHandshake => 1,
@@ -1015,6 +1100,33 @@ pub(super) fn parse_broker_endpoint(entry: &str) -> (String, u16) {
     }
 }
 
+/// The APIs whose version range is checked against the broker's on connect.
+const NEGOTIATED_APIS: [ApiKey; 8] = [
+    ApiKey::Produce,
+    ApiKey::Fetch,
+    ApiKey::ListOffsets,
+    ApiKey::Metadata,
+    ApiKey::OffsetCommit,
+    ApiKey::OffsetFetch,
+    ApiKey::FindCoordinator,
+    ApiKey::CreateTopics,
+];
+
+/// The version to send for an API this client speaks up to `builtin`, given
+/// the `(min, max)` the broker advertises for it: the highest version both
+/// sides have.
+///
+/// With no common version (the broker's minimum is above `builtin`) and for
+/// an API the broker does not list, the built-in version is sent as it was
+/// before negotiation existed: there is no version that would work, and the
+/// broker's answer to this one names the problem.
+fn negotiated_version(builtin: i16, advertised: Option<(i16, i16)>) -> i16 {
+    match advertised {
+        Some((min, max)) if builtin.min(max) >= min => builtin.min(max),
+        _ => builtin,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A TLS write can return with its last records still in the rustls
@@ -1170,9 +1282,13 @@ mod tests {
         );
 
         // The public request path reconnects, then decodes a fresh response.
+        // The reconnect negotiates versions first, so
+        // the broker answers that ApiVersions and then the retried request.
         let broker = tokio::spawn(async move {
             let (mut server, _) = listener.accept().await.unwrap();
             server.write_all(&frame).await.unwrap();
+            server.write_all(&frame).await.unwrap();
+            server
         });
         client
             .send_request::<ApiVersionsRequest, ApiVersionsResponse>(
@@ -1181,7 +1297,7 @@ mod tests {
             )
             .await
             .unwrap();
-        broker.await.unwrap();
+        let _server = broker.await.unwrap();
         assert!(client.connection.lock().await.is_some());
     }
 
@@ -1218,6 +1334,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(client.connection.lock().await.is_some());
+    }
+
+    /// A broker that advertises Produce 0..7 (Redpanda)
+    /// gets Produce v7; the other APIs keep their built-in version when the
+    /// broker takes it, and an explicit produce_api_version still wins.
+    #[tokio::test]
+    async fn api_versions_lower_requests_to_the_broker_maximum() {
+        use bytes::{BufMut, BytesMut};
+        use kafka_protocol::messages::api_versions_response::ApiVersion;
+        use kafka_protocol::messages::ApiVersionsResponse;
+        use tokio::io::AsyncWriteExt;
+
+        let mut body = BytesMut::new();
+        ResponseHeader::default().encode(&mut body, 0).unwrap();
+        ApiVersionsResponse::default()
+            .with_api_keys(vec![
+                ApiVersion::default().with_api_key(0).with_max_version(7),
+                ApiVersion::default()
+                    .with_api_key(1)
+                    .with_min_version(4)
+                    .with_max_version(13),
+                ApiVersion::default().with_api_key(2).with_max_version(6),
+                ApiVersion::default().with_api_key(3).with_max_version(12),
+            ])
+            .encode(&mut body, 3)
+            .unwrap();
+        let mut frame = BytesMut::new();
+        frame.put_i32(body.len() as i32);
+        frame.extend_from_slice(&body);
+
+        let (client, mut server, _listener) = connected_pair().await;
+        assert_eq!(client.get_api_version(ApiKey::Produce), 8);
+        server.write_all(&frame).await.unwrap();
+        client.negotiate_api_versions("test").await.unwrap();
+        assert_eq!(client.produce_api_version(), 7);
+        assert_eq!(client.get_api_version(ApiKey::Fetch), 11);
+        assert_eq!(client.get_api_version(ApiKey::ListOffsets), 5);
+        assert_eq!(client.get_api_version(ApiKey::Metadata), 12);
+        assert_eq!(client.get_api_version(ApiKey::ApiVersions), 3);
+        assert!(client.connection.lock().await.is_some());
+
+        let pinned = client_with_produce_version(Some(8));
+        *pinned.broker_versions.lock().unwrap() = HashMap::from([(0, (0, 7))]);
+        assert_eq!(pinned.produce_api_version(), 8);
+    }
+
+    #[test]
+    fn the_version_sent_is_the_highest_both_sides_have() {
+        // Redpanda 24.2 and 25.1: Produce 0..7, Metadata 0..8, ListOffsets 0..4.
+        assert_eq!(negotiated_version(8, Some((0, 7))), 7);
+        assert_eq!(negotiated_version(12, Some((0, 8))), 8);
+        assert_eq!(negotiated_version(5, Some((0, 4))), 4);
+        // A broker ahead of the client: the client's own maximum.
+        assert_eq!(negotiated_version(11, Some((4, 16))), 11);
+        assert_eq!(negotiated_version(8, Some((8, 8))), 8);
+        // No common version, or an API the broker does not list: unchanged,
+        // never a version below the broker's minimum or above the client's.
+        assert_eq!(negotiated_version(3, Some((4, 16))), 3);
+        assert_eq!(negotiated_version(8, None), 8);
     }
 
     #[test]

@@ -627,7 +627,12 @@ impl PartitionLeaderRouter {
         // not have an elected leader yet, or the leader may move. Retry like
         // `produce` does instead of failing the topic on the first answer.
         const MAX_LEADER_RETRIES: u32 = 20;
+        // A partition missing from the cluster metadata
+        // this many refreshes in a row belongs to a deleted topic; stop
+        // retrying instead of spending all MAX_LEADER_RETRIES on it.
+        const MAX_ABSENT_REFRESHES: u32 = 3;
         let mut leader_attempts = 0;
+        let mut absent_refreshes = 0;
         loop {
             match self.get_offsets_internal(topic, partition, isolation).await {
                 Ok(offsets) => return Ok(offsets),
@@ -642,11 +647,23 @@ impl PartitionLeaderRouter {
                     // Routing problem, not a connection problem: refresh the
                     // leader map and retry; every pool stays intact. A refresh
                     // that finds no leader yet is retried with the request.
-                    if let Err(refresh) = self.refresh_partition_leader(topic, partition).await {
-                        debug!(
-                            "Leader refresh for {}/{} failed (will retry): {}",
-                            topic, partition, refresh
-                        );
+                    match self.refresh_partition_leader(topic, partition).await {
+                        Ok(()) => absent_refreshes = 0,
+                        Err(refresh) => {
+                            if matches!(
+                                refresh,
+                                crate::Error::Kafka(KafkaError::PartitionNotAvailable { .. })
+                            ) {
+                                absent_refreshes += 1;
+                                if absent_refreshes >= MAX_ABSENT_REFRESHES {
+                                    return Err(refresh);
+                                }
+                            }
+                            debug!(
+                                "Leader refresh for {}/{} failed (will retry): {}",
+                                topic, partition, refresh
+                            );
+                        }
                     }
                 }
                 Err(e) => return Err(e),

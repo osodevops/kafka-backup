@@ -20,6 +20,9 @@ pub struct BrokerMetadata {
 #[derive(Debug, Clone)]
 pub struct TopicMetadata {
     pub name: String,
+    /// The topic ID (Metadata v10+), `None` when the
+    /// broker reports none (all-zero UUID).
+    pub topic_id: Option<String>,
     pub is_internal: bool,
     pub partitions: Vec<PartitionMetadata>,
 }
@@ -100,8 +103,11 @@ pub async fn fetch_metadata(
                 })
                 .collect();
 
+            let topic_id = (!topic.topic_id.is_nil()).then(|| topic.topic_id.to_string());
+
             Some(TopicMetadata {
                 name,
+                topic_id,
                 is_internal: topic.is_internal,
                 partitions,
             })

@@ -141,7 +141,7 @@ All are optional and live under `source.connection` / `target.connection`.
 | `connection.tcp_nodelay` | bool | `true` | Disable Nagle's algorithm (lower request latency) |
 | `connection.fetch_max_wait_ms` | integer | `500` | Broker Fetch wait in ms, 0–30000; older remote reads may use this too. With KIP-1018, remote reads use broker `remote.fetch.max.wait.ms` instead. Does not extend client timeouts or the no-progress budget |
 | `connection.connections_per_broker` | integer | `4` | TCP connections kept per broker; concurrent partitions share them, so raise this on high-latency links |
-| `connection.produce_api_version` | integer | unset (8) | Produce API version to send, `7` or `8`. The client does not negotiate API versions yet, so set it for a target broker whose maximum is lower. **Redpanda needs `7`**: it advertises Produce `0..7` and drops the connection on version 8, so every topic of a restore fails with `early eof` (the error now says so). Versions below 7 are rejected: every batch this client produces is zstd-compressed, which brokers accept from version 7. Only Produce requests follow it; a backup never produces |
+| `connection.produce_api_version` | integer | unset (negotiated) | Pin the Produce API version, `7` or `8`. Normally left unset: since 0.31.0 the client asks every broker for its versions (ApiVersions) on each connect and sends the highest one both sides have, at most 8, so Redpanda releases that take Produce `0..7` get version 7 on their own. A value set here wins over the negotiated one. Versions below 7 are rejected: every batch this client produces is zstd-compressed, which brokers accept from version 7. Only Produce requests follow it; a backup never produces |
 
 ```yaml
 source:
@@ -608,6 +608,8 @@ the values in `kafka-backup-core`'s `BackupOptions::default()`.
 | `checkpoint_interval_secs` | int | No | `5` | **Deprecated (0.22.0) — no effect.** Offsets are checkpointed at the end of every backup cycle; a warning is logged if set |
 | `sync_interval_secs` | int | No | `30` | How often the manifest is saved during a run. Offset checkpoints only move after the manifest save that lists the data, so they lag by at most this interval (the end of every cycle, an error and shutdown always save). `offset_storage.sync_interval_secs` overrides how often `offsets.db` is uploaded |
 | `shutdown_grace_secs` | int | No | `30` | On SIGTERM / Ctrl-C, how long partitions get to stop fetching, write their buffered records as a final segment and record it in the manifest before they are aborted (an aborted partition loses nothing durable; it re-reads on the next run) |
+| `hourly_folders` | bool | No | `false` | Write every UTC hour into its own folder with its own manifest — see [Hourly folders](#hourly-folders) |
+| `max_save_age_secs` | int | No | unset | End the backup with an error when no manifest save has succeeded for this many seconds (storage unreachable, or Kafka unreachable so no cycle completes). The command exits non-zero so a supervisor restarts it; `kafka_backup_last_manifest_save_timestamp_seconds` exposes the same time. Unset: no limit |
 | `include_offset_headers` | bool | No | **`true`** | Add `x-original-offset` / `x-original-timestamp` headers to every archived record — see [Offset-tracking headers](#offset-tracking-headers) |
 | `source_cluster_id` | string | No | unset | Recorded in the `x-source-cluster` header (only with `include_offset_headers`) |
 | `include_internal_topics` | bool | No | `false` | Also back up internal topics listed in `internal_topics` |
@@ -781,6 +783,73 @@ gauge is subject to `metrics.max_partition_labels`.
 This ensures consistent "point-in-time" snapshots for disaster recovery, even with high-throughput topics.
 
 > **Note:** `stop_at_current_offsets` is incompatible with `continuous: true`. Use snapshot mode for scheduled backups (CronJobs), and continuous mode for streaming replication.
+
+### Hourly folders
+
+With `backup.hourly_folders: true` a backup set is a series of folders under
+`<backup_id>/`, each with its own `manifest.json`, segments and
+`consumer-groups-snapshot.json`, so no manifest holds more than an hour.
+
+| Folder | Written by | Holds |
+|--------|-----------|-------|
+| `<YYYY-MM-DD-HH>-00-00` | A continuous backup, for every UTC hour it runs through | The records read during that hour |
+| `<YYYY-MM-DD-HH-MM-SS>` | A continuous backup that starts and finds no folder for the current hour | A **full pass**: every partition from its earliest offset, then the records read until the hour changes |
+| `<YYYY-MM-DD-HH-MM-SS>.full` | `continuous: false` (needs `stop_at_current_offsets: true`) | A one-shot full backup: every partition from its earliest offset up to the offsets taken at start |
+
+`<backup_id>/folders.json` lists every folder with the time it was opened,
+whether it started with a full pass and when that pass finished. Each folder
+also has a marker `<backup_id>/folders/<folder>.json`; the index is rebuilt
+from the markers, so a continuous backup and a one-shot full backup of the
+same backup set can run at the same time without losing a folder from it.
+
+A full folder is marked `complete` in its manifest once every partition has
+been read up to the offsets taken when the folder was opened. Only a complete
+full folder starts a restore chain.
+
+**Restore** with `restore.hourly_folders: true`. For the restore point T
+(`time_window_end`, else now) the restore reads the last full folder whose full
+pass finished at or before T (the first folder when there is none), every
+later folder opened by T, and the next one. Offsets two folders both hold are
+restored once. The consumer-group snapshot is the one of the last folder
+opened by T.
+
+Things to know:
+
+- A continuous backup that restarts within the first hour of its start folder
+  opens a new full folder and reads every partition from its earliest offset
+  again.
+- `backup.retention` is not applied (a warning says so). Remove old folders
+  with a storage lifecycle rule, and keep the last complete full folder and
+  everything after it.
+- `list`, `describe`, `validate` and `prune` read `<backup_id>/manifest.json`
+  and do not read a backup written in hourly folders. Point them at one folder
+  with `--backup-id <backup_id>/<folder>`.
+
+### Deleted and re-created topics
+
+The manifest keeps one entry per topic **incarnation**: `topic_id` (the Kafka
+topic ID, from brokers that report one), `first_seen` and `deleted_at`. A topic
+deleted and created again under the same name is a new incarnation, read from
+its first offset into its own entry; segment keys carry the topic ID
+(`topics/<topic>/<topic_id>/partition=<n>/…`), so it never overwrites the
+segments of the deleted one.
+
+- A changed topic ID marks the old incarnation deleted at once. A topic that
+  is only missing from the cluster metadata is marked deleted after three
+  consecutive metadata reads over at least 30 seconds without it: a topic that
+  still exists can be left out of one response (a topic-level error, a broker
+  whose metadata lags, an ACL change), and its resume position must survive
+  that.
+- A topic named literally in `source.topics.include` that is deleted still
+  fails the backup under `on_missing_topic: fail` (the default). Select it with
+  a pattern, or set `on_missing_topic: warn`, to keep the backup running.
+- **A restore brings back the incarnation that existed at the restore point.**
+  A topic the backup found deleted at or before the point is not restored; a
+  warning names it and its `deleted_at`. To restore a topic that was deleted,
+  set `restore.time_window_end` to a time before that.
+- A broker that reports no topic ID (Kafka before 2.8; Redpanda 25.1 and earlier, which stop at Metadata v8)
+  cannot tell a quickly re-created topic from the old one; those backups behave
+  as before 0.31.0.
 
 ### Resume and checkpoints
 
@@ -1068,6 +1137,7 @@ metrics:
 | `kafka_backup_aborted_records_dropped_total` | Counter | Records of aborted transactions not archived (`isolation_level: read_committed`) |
 | `kafka_backup_control_records_skipped_total` | Counter | Transaction markers not archived (`isolation_level: read_committed`) |
 | `kafka_backup_missing_topics` | Gauge | Literal include topics absent from the cluster at the last discovery pass (`backup.on_missing_topic: warn`); returns to 0 once they exist |
+| `kafka_backup_last_manifest_save_timestamp_seconds` | Gauge | Unix time of the last successful manifest save of the running backup (the run start before the first). Alert on `time() -` this, or let `backup.max_save_age_secs` end the run |
 | `kafka_backup_segments_pruned_total` | Counter | Segments deliberately deleted by retention (`prune` / `backup.retention`) |
 | `kafka_backup_bytes_pruned_total` | Counter | Compressed bytes deleted by retention |
 | `kafka_backup_compression_ratio` | Gauge | Compression efficiency |
@@ -1121,6 +1191,7 @@ Neither removes headers that are already in the archive — that is what
 |--------|------|----------|---------|-------------|
 | `time_window_start` | int | No | - | Start timestamp (ms since epoch) |
 | `time_window_end` | int | No | - | End timestamp (ms since epoch) |
+| `hourly_folders` | bool | No | `false` | The backup was written with `backup.hourly_folders`: restore from the chain of its folders up to `time_window_end` (now when unset) — see [Hourly folders](#hourly-folders) |
 
 ```yaml
 restore:

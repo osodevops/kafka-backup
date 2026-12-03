@@ -299,6 +299,11 @@ s3://kafka-backups/
                     └── segment-00000000000000125000.bin.zst
 ```
 
+New segments sit under `topics/{topic}/{topic_id}/partition={id}/` when the broker
+reports a topic ID (0.31.0). With `backup.hourly_folders` the same layout repeats
+under `{backup_id}/{folder}/`, next to `{backup_id}/folders.json` and the markers
+`{backup_id}/folders/{folder}.json` (`backup/folders.rs`).
+
 Header names kafka-backup adds live in `crates/kafka-backup-core/src/offset_headers.rs`.
 
 ## Configuration Format

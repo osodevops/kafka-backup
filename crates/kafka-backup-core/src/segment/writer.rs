@@ -176,6 +176,7 @@ impl SegmentFlusher {
             covered_end_offset: Some(sealed.covered_end),
             control_records_skipped: sealed.control_records_skipped,
             aborted_records_dropped: sealed.aborted_records_dropped,
+            restore_from_offset: None,
         };
 
         info!(

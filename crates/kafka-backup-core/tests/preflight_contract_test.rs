@@ -164,6 +164,7 @@ fn write_legacy_json_segment(
         covered_end_offset: None,
         control_records_skipped: 0,
         aborted_records_dropped: 0,
+        restore_from_offset: None,
     }
 }
 
@@ -179,10 +180,16 @@ fn write_manifest(dir: &Path, partitions: Vec<PartitionBackup>) -> BackupManifes
             original_partition_count: Some(partitions.len().max(1) as i32),
             source_replication_factor: None,
             configurations: Default::default(),
+            topic_id: None,
+            first_seen: None,
+            deleted_at: None,
             partitions,
         }],
         missing_topics: Vec::new(),
         isolation_level: None,
+        folder: None,
+        complete: false,
+        complete_at: None,
     };
     let path = dir.join(BACKUP_ID).join("manifest.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

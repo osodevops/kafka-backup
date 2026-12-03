@@ -1047,12 +1047,46 @@ impl RestoreEngine {
         finalize_restore_report(report)
     }
 
+    /// Where the consumer-group snapshot of the restore
+    /// point lives (`backup_id`, or its chain folder with hourly folders).
+    async fn snapshot_prefix(&self) -> Result<String> {
+        if !self
+            .config
+            .restore
+            .as_ref()
+            .is_some_and(|r| r.hourly_folders)
+        {
+            return Ok(self.config.backup_id.clone());
+        }
+        let at = restore_point(self.config.restore.as_ref());
+        let entries =
+            crate::backup::folders::read_index(self.storage.as_ref(), &self.config.backup_id)
+                .await?;
+        match crate::backup::folders::chain_folders(
+            self.storage.as_ref(),
+            &self.config.backup_id,
+            &entries,
+            at,
+        )
+        .await?
+        {
+            Some((chain, idx)) => Ok(crate::backup::folders::folder_prefix(
+                &self.config.backup_id,
+                &chain[idx].folder,
+            )),
+            None => Ok(self.config.backup_id.clone()),
+        }
+    }
+
     /// Load the consumer group snapshot written by `snapshot_consumer_groups()`.
     ///
     /// Reads `{backup_id}/consumer-groups-snapshot.json`. Returns an error when the
     /// file is absent so the caller can treat it as a non-fatal warning.
     async fn load_auto_consumer_group_snapshot(&self) -> Result<AutoConsumerGroupSnapshot> {
-        let key = format!("{}/consumer-groups-snapshot.json", self.config.backup_id);
+        let key = format!(
+            "{}/consumer-groups-snapshot.json",
+            self.snapshot_prefix().await?
+        );
         let data = self.storage.get(&key).await.map_err(|e| {
             Error::BackupNotFound(format!(
                 "consumer-groups-snapshot.json not found at '{}': {}",
@@ -1143,6 +1177,33 @@ impl RestoreEngine {
 
     /// Load the backup manifest from storage
     async fn load_manifest(&self) -> Result<BackupManifest> {
+        // A backup written in hourly folders is restored
+        // from the chain of its folders up to the restore point.
+        if self
+            .config
+            .restore
+            .as_ref()
+            .is_some_and(|r| r.hourly_folders)
+        {
+            let at = restore_point(self.config.restore.as_ref());
+            let (mut manifest, snapshot_folder) = crate::backup::folders::load_chain(
+                self.storage.as_ref(),
+                &self.config.backup_id,
+                at,
+            )
+            .await?;
+            self.health.mark_healthy("storage");
+            warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
+            info!(
+                "Loaded hourly-folder chain up to {} (consumer groups from {}): {} topics, {} total records",
+                at,
+                snapshot_folder,
+                manifest.topics.len(),
+                manifest.total_records()
+            );
+            return Ok(manifest);
+        }
+
         let manifest_key = format!("{}/manifest.json", self.config.backup_id);
 
         let data = self.storage.get(&manifest_key).await.map_err(|e| {
@@ -1156,7 +1217,11 @@ impl RestoreEngine {
 
         self.health.mark_healthy("storage");
 
-        let manifest: BackupManifest = serde_json::from_slice(&data)?;
+        let mut manifest: BackupManifest = serde_json::from_slice(&data)?;
+        // Only the incarnation of each topic that existed
+        // at the restore point; topics deleted before it are not restored.
+        let at = restore_point(self.config.restore.as_ref());
+        warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
         info!(
             "Loaded manifest: {} topics, {} total records",
             manifest.topics.len(),
@@ -3207,5 +3272,26 @@ mod tests {
         assert_eq!(planned_offsets.get(&0), Some(&110));
         assert_eq!(planned_offsets.get(&1), Some(&210));
         assert_eq!(planned_offsets.get(&5), Some(&510));
+    }
+}
+
+/// The point a restore targets — `time_window_end`, or
+/// now when the restore is to the latest state.
+pub(crate) fn restore_point(options: Option<&crate::config::RestoreOptions>) -> i64 {
+    options
+        .and_then(|o| o.time_window_end)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+}
+
+/// Say which topics a restore to `at_ms` leaves out because the backup found
+/// them deleted by then, and how to get them back.
+pub(crate) fn warn_on_skipped_topics(skipped: &[(String, i64)], at_ms: i64) {
+    for (topic, deleted_at) in skipped {
+        warn!(
+            "Topic {} is not restored: the backup found it deleted at {} (epoch ms), at or \
+             before the restore point {}. To restore it, set restore.time_window_end to a \
+             time before {}",
+            topic, deleted_at, at_ms, deleted_at
+        );
     }
 }

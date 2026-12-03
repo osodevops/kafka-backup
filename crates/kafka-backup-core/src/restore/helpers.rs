@@ -25,14 +25,14 @@ pub async fn read_segment(
 ) -> Result<Vec<BackupRecord>> {
     let data = storage.get(&segment.key).await?;
 
-    if data.len() >= 4 && data[0..4] == MAGIC_BYTES {
+    let mut records = if data.len() >= 4 && data[0..4] == MAGIC_BYTES {
         // Binary format
         let mut reader = SegmentReader::open(data)?;
         let binary_records = reader.read_all()?;
-        Ok(binary_records
+        binary_records
             .into_iter()
             .map(binary_to_backup_record)
-            .collect())
+            .collect::<Vec<_>>()
     } else {
         // Legacy JSON format — detect compression from the key's extension.
         // `detect_from_extension` matches on `.zst` / `.lz4` suffixes, so it
@@ -40,9 +40,14 @@ pub async fn read_segment(
         // compressed legacy segment fail to decompress).
         let algo = detect_from_extension(&segment.key);
         let decompressed = decompress(&data, algo)?;
-        let records: Vec<BackupRecord> = serde_json::from_slice(&decompressed)?;
-        Ok(records)
+        serde_json::from_slice::<Vec<BackupRecord>>(&decompressed)?
+    };
+    // In a restore chain an earlier folder already holds
+    // the records of this segment below `restore_from_offset`.
+    if let Some(from) = segment.restore_from_offset {
+        records.retain(|r| r.offset >= from);
     }
+    Ok(records)
 }
 
 /// Convert a binary segment record into the in-memory [`BackupRecord`].
@@ -162,7 +167,9 @@ pub(crate) fn segments_in_offset_order<'a>(
     segments: impl IntoIterator<Item = &'a SegmentMetadata>,
 ) -> Vec<&'a SegmentMetadata> {
     let mut ordered: Vec<&SegmentMetadata> = segments.into_iter().collect();
-    ordered.sort_by_key(|s| s.start_offset);
+    // A chain segment is replayed from its first
+    // uncovered offset, so it sorts by that offset.
+    ordered.sort_by_key(|s| s.effective_start());
     ordered
 }
 
@@ -180,6 +187,8 @@ pub(crate) async fn count_archive_records(
     let mut end = None;
     let mut scan = options.record_filter.is_some();
     for segment in &ordered {
+        // A chain segment holds fewer records than its count.
+        scan |= segment.restore_from_offset.is_some();
         scan |= end.is_some_and(|last| segment.start_offset <= last)
             || options
                 .time_window_start
@@ -550,6 +559,7 @@ mod tests {
                 covered_end_offset: None,
                 control_records_skipped: 0,
                 aborted_records_dropped: 0,
+                restore_from_offset: None,
             };
 
             let out = read_segment(&storage, &segment)
@@ -753,6 +763,7 @@ mod tests {
             covered_end_offset: None,
             control_records_skipped: 0,
             aborted_records_dropped: 0,
+            restore_from_offset: None,
         }
     }
 
@@ -939,5 +950,52 @@ mod tests {
             assert!(err.contains("schema IDs are positive"), "{err}");
             assert_eq!(zero[0].value, Some(vec![0, 0, 0, 0, 7, 1]));
         }
+    }
+}
+
+/// A chain segment read from its first
+/// uncovered offset.
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use crate::manifest::BackupRecord;
+    use crate::storage::MemoryBackend;
+
+    #[tokio::test]
+    async fn records_below_restore_from_offset_are_skipped() {
+        let records: Vec<BackupRecord> = (7..=9)
+            .map(|offset| BackupRecord {
+                key: None,
+                value: Some(b"v".to_vec()),
+                headers: vec![],
+                timestamp: 1_700_000_000_000 + offset,
+                offset,
+            })
+            .collect();
+        let json = serde_json::to_vec(&records).unwrap();
+        let storage = MemoryBackend::new();
+        let key = "b/topics/t/partition=0/segment-00000007.json".to_string();
+        storage.put(&key, json.clone().into()).await.unwrap();
+        let mut segment = SegmentMetadata {
+            key,
+            start_offset: 7,
+            end_offset: 9,
+            start_timestamp: 0,
+            end_timestamp: 0,
+            record_count: 3,
+            uncompressed_size: json.len() as u64,
+            compressed_size: 0,
+            sha256: String::new(),
+            uploaded_at: 0,
+            covered_start_offset: None,
+            covered_end_offset: None,
+            control_records_skipped: 0,
+            aborted_records_dropped: 0,
+            restore_from_offset: None,
+        };
+        assert_eq!(read_segment(&storage, &segment).await.unwrap().len(), 3);
+        segment.restore_from_offset = Some(9);
+        let out = read_segment(&storage, &segment).await.unwrap();
+        assert_eq!(out.iter().map(|r| r.offset).collect::<Vec<_>>(), vec![9]);
     }
 }

@@ -432,7 +432,23 @@ fn offset_commit(
     OffsetCommitResponse::default().with_topics(topics)
 }
 
+/// The client sends ApiVersions on every connect; it is
+/// answered here (empty list) and the next request is returned.
 async fn read_request(stream: &mut TcpStream) -> Option<(ApiKey, i16, i32, Bytes)> {
+    loop {
+        let (api_key, version, correlation_id, body) = read_any_request(stream).await?;
+        if api_key != ApiKey::ApiVersions {
+            return Some((api_key, version, correlation_id, body));
+        }
+        let mut out = BytesMut::new();
+        kafka_protocol::messages::ApiVersionsResponse::default()
+            .encode(&mut out, version)
+            .unwrap();
+        write_response(stream, api_key, version, correlation_id, &out).await;
+    }
+}
+
+async fn read_any_request(stream: &mut TcpStream) -> Option<(ApiKey, i16, i32, Bytes)> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await.ok()?;
     let mut frame = vec![0u8; i32::from_be_bytes(len_buf) as usize];
