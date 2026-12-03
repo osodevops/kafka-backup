@@ -118,7 +118,7 @@ urlencoding = "2.1"
 # Apicurio Registry backup and restore: the export archive, Protobuf
 # descriptors for message-index framing, and the restore journal lock
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
-protox = "0.9"
+protox = "0.10"
 protox-parse = "0.9"
 prost-types = "0.14"
 fs2 = "0.4"
