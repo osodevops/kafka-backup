@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2026-12-03
+
+### Fixed
+- **Backup and restore failed against Redpanda releases with older Kafka API versions** with `early eof` on the first request. The client sent fixed request versions (Produce 8, Metadata 9, ListOffsets 5); a broker that does not take a version closes the connection. Redpanda 24.2 and 25.1, for example, advertise Produce `0..7`, Metadata `0..8` and ListOffsets `0..4`, so every backup and every restore failed there, and `connection.produce_api_version: 7` only helped the Produce request. The client now sends ApiVersions after every connect, SASL authentication and reconnect, and uses for each API the highest version both sides have. `connection.produce_api_version` still wins when set and is no longer needed for Redpanda ([#284](https://github.com/osodevops/kafka-backup/pull/284)).
+- A topic deleted while a backup cycle runs no longer fails the cycle when it was selected by a pattern (or with `on_missing_topic: warn`), and reading the offsets of a partition that is gone stops after three metadata refreshes instead of twenty.
+- With hundreds of topics a continuous backup cycle spent most of its time saving the manifest once per topic. The topic metadata is now published once per process, and again only when a topic's partition count, replication factor or topic ID changes.
+
+### Added
+- **Hourly folders** (`backup.hourly_folders`, `restore.hourly_folders`): a continuous backup writes every UTC hour into its own folder with its own manifest; a start opens a full folder read from the earliest offsets; `continuous: false` makes a one-shot full backup into `<time>.full`. A restore reads the chain of folders for its restore point. See [Hourly folders](docs/configuration.md#hourly-folders).
+- **Deleted and re-created topics.** The manifest keeps one entry per topic incarnation (`topic_id` from Metadata v12, `first_seen`, `deleted_at`) and segment keys carry the topic ID, so a topic created again under the same name is backed up from its first offset without touching the deleted one's segments. See [Deleted and re-created topics](docs/configuration.md#deleted-and-re-created-topics).
+- `backup.max_save_age_secs` ends a backup with an error when no manifest save has succeeded for that long, and `kafka_backup_last_manifest_save_timestamp_seconds` exposes the time of the last one.
+
+### Changed
+- **A restore no longer brings back a topic the backup found deleted at or before the restore point** (`restore.time_window_end`, else now). The restore logs a warning that names the topic and when it was found deleted; set `time_window_end` to a time before that to restore it. Backups written before 0.31.0 record no deletions and restore as before.
+- New segments are stored under `topics/<topic>/<topic_id>/partition=<n>/` when the broker reports a topic ID. Existing segments keep their keys and backup sets written by earlier versions are continued and restored unchanged; versions before 0.31.0 can restore the new layout, because the manifest names every segment key.
+- Every connect sends one more request (ApiVersions). A custom mock broker or proxy in front of Kafka has to answer it.
+- **Breaking** (`kafka-backup-core`): new public fields on `BackupManifest` (`folder`, `complete`, `complete_at`), `TopicBackup` (`topic_id`, `first_seen`, `deleted_at`), `SegmentMetadata` (`restore_from_offset`), `BackupOptions` (`hourly_folders`, `max_save_age_secs`), `RestoreOptions` (`hourly_folders`), `TopicMetadata` (`topic_id`), `PartitionPrunePlan` (`topic_id`) and `PrometheusMetrics`. Code that builds these as struct literals must add the fields.
+
 ## [0.30.3] - 2026-11-24
 
 ### Security

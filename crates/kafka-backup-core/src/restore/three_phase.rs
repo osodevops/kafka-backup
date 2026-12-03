@@ -469,7 +469,7 @@ impl ThreePhaseRestore {
             let at = super::engine::restore_point(self.config.restore.as_ref());
             let (mut manifest, _) =
                 crate::backup::folders::load_chain(storage, &self.config.backup_id, at).await?;
-            manifest.retain_incarnations_at(at);
+            super::engine::warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
             return Ok(manifest);
         }
         let manifest_key = format!("{}/manifest.json", self.config.backup_id);
@@ -481,7 +481,8 @@ impl ThreePhaseRestore {
         })?;
         let mut manifest: BackupManifest = serde_json::from_slice(&data)?;
         // Same incarnation choice as the restore engine.
-        manifest.retain_incarnations_at(super::engine::restore_point(self.config.restore.as_ref()));
+        let at = super::engine::restore_point(self.config.restore.as_ref());
+        super::engine::warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
         Ok(manifest)
     }
 }

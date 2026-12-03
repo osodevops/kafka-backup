@@ -105,29 +105,38 @@ impl BackupManifest {
             .find(|t| t.name == name && t.is_live())
     }
 
-    /// Keep, per topic name, only the incarnation that existed at `at_ms`:
-    /// `first_seen <= at_ms` (unknown counts as always) and no `deleted_at`
-    /// at or before `at_ms`. Of several candidates the latest `first_seen`
-    /// wins. Names with no incarnation alive at `at_ms` are dropped, so a
-    /// restore never brings back a topic deleted before the restore point.
-    pub fn retain_incarnations_at(&mut self, at_ms: i64) {
-        let alive = |t: &TopicBackup| {
-            t.first_seen.is_none_or(|f| f <= at_ms) && t.deleted_at.is_none_or(|d| d > at_ms)
-        };
+    /// Keep, per topic name, only the incarnation a restore to `at_ms` wants:
+    /// the oldest one not found gone (`deleted_at`) at or before `at_ms`.
+    ///
+    /// `first_seen` only orders the incarnations of a name; it never excludes
+    /// one. It is when the backup first saw the topic, not when the topic was
+    /// created, and the records in the backup are older than it: a restore to
+    /// a point before the backup started must still get the topic, cut to
+    /// that point by the record timestamps.
+    ///
+    /// Returns the names left with no incarnation, each with the latest time
+    /// one was found gone, so the caller can say what a restore skips: a topic
+    /// deleted at or before the restore point is not restored.
+    pub fn retain_incarnations_at(&mut self, at_ms: i64) -> Vec<(String, i64)> {
         let mut chosen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut gone: BTreeMap<String, i64> = BTreeMap::new();
         for (idx, topic) in self.topics.iter().enumerate() {
-            if !alive(topic) {
+            if let Some(deleted) = topic.deleted_at.filter(|d| *d <= at_ms) {
+                let latest = gone.entry(topic.name.clone()).or_insert(deleted);
+                *latest = (*latest).max(deleted);
                 continue;
             }
             match chosen.get(&topic.name) {
+                // Ties keep the entry listed first.
                 Some(&prev)
                     if self.topics[prev].first_seen.unwrap_or(i64::MIN)
-                        >= topic.first_seen.unwrap_or(i64::MIN) => {}
+                        <= topic.first_seen.unwrap_or(i64::MIN) => {}
                 _ => {
                     chosen.insert(topic.name.clone(), idx);
                 }
             }
         }
+        gone.retain(|name, _| !chosen.contains_key(name));
         let keep: std::collections::HashSet<usize> = chosen.into_values().collect();
         let mut idx = 0;
         self.topics.retain(|_| {
@@ -135,6 +144,7 @@ impl BackupManifest {
             idx += 1;
             k
         });
+        gone.into_iter().collect()
     }
 
     /// Get total record count across all segments
@@ -3061,14 +3071,43 @@ mod incarnation_tests {
         before.retain_incarnations_at(300);
         let ids: Vec<_> = before.topics.iter().map(|t| t.topic_id.clone()).collect();
         assert_eq!(ids, vec![Some("old".to_string()), None]);
-        let mut after = manifest(topics.clone());
+        let mut after = manifest(topics);
         after.retain_incarnations_at(700);
         let ids: Vec<_> = after.topics.iter().map(|t| t.topic_id.clone()).collect();
         assert_eq!(ids, vec![Some("new".to_string()), None]);
-        let mut too_early = manifest(topics);
-        too_early.retain_incarnations_at(50);
-        assert_eq!(too_early.topics.len(), 1);
-        assert_eq!(too_early.topics[0].name, "u");
+    }
+
+    /// `first_seen` is when the backup first saw the topic, and the records it
+    /// then read are older. A restore to a point before the backup started
+    /// used to drop every topic and restore nothing, with exit code 0.
+    #[test]
+    fn a_point_before_the_backup_first_saw_the_topic_still_gets_it() {
+        let mut m = manifest(vec![
+            incarnation("t", Some("old"), Some(100), Some(500)),
+            incarnation("t", Some("new"), Some(500), None),
+            incarnation("fresh", Some("f"), Some(100), None),
+        ]);
+        assert!(m.retain_incarnations_at(50).is_empty());
+        let kept: Vec<_> = m
+            .topics
+            .iter()
+            .map(|t| (t.name.as_str(), t.topic_id.as_deref()))
+            .collect();
+        assert_eq!(kept, vec![("t", Some("old")), ("fresh", Some("f"))]);
+    }
+
+    #[test]
+    fn names_with_no_incarnation_left_are_reported_with_their_deletion_time() {
+        let mut m = manifest(vec![
+            incarnation("gone", Some("a"), Some(100), Some(300)),
+            incarnation("gone", Some("b"), Some(300), Some(500)),
+            incarnation("t", Some("old"), Some(100), Some(500)),
+            incarnation("t", Some("new"), Some(500), None),
+        ]);
+        let skipped = m.retain_incarnations_at(600);
+        assert_eq!(skipped, vec![("gone".to_string(), 500)]);
+        assert_eq!(m.topics.len(), 1);
+        assert_eq!(m.topics[0].topic_id.as_deref(), Some("new"));
     }
 
     #[test]

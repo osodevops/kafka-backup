@@ -53,6 +53,52 @@ pub struct BackupEngine {
     /// The current hourly-folder state (`None` without
     /// `backup.hourly_folders`).
     folder_state: parking_lot::Mutex<Option<FolderState>>,
+    /// Live topics missing from the cluster metadata, not yet confirmed
+    /// deleted (see [`AbsentTopics`]).
+    absent_topics: parking_lot::Mutex<AbsentTopics>,
+}
+
+/// A topic counts as deleted once it has been missing from this many
+/// consecutive metadata reads...
+const TOPIC_GONE_MIN_OBSERVATIONS: u32 = 3;
+/// ...spanning at least this long.
+const TOPIC_GONE_MIN_MS: i64 = 30_000;
+
+/// Topics the backup knows that are missing from the cluster metadata.
+///
+/// One metadata response without a topic does not prove the topic was
+/// deleted: a topic that still exists is left out while it answers with a
+/// topic-level error (`LEADER_NOT_AVAILABLE`), while the answering broker's
+/// metadata lags the controller, and while the principal's ACLs are being
+/// changed. Marking it deleted drops its resume positions, and the backup
+/// would read the whole topic again when it shows up. So a topic is only
+/// confirmed gone after [`TOPIC_GONE_MIN_OBSERVATIONS`] consecutive misses
+/// over [`TOPIC_GONE_MIN_MS`]. A changed topic ID needs no such wait: it is
+/// proof of a new topic.
+#[derive(Debug, Default)]
+struct AbsentTopics {
+    /// Topic -> (first miss, epoch ms; consecutive misses).
+    missing: HashMap<String, (i64, u32)>,
+}
+
+impl AbsentTopics {
+    /// `name` is missing from the metadata read at `now_ms`. Returns when it
+    /// went missing once that is confirmed, and forgets it.
+    fn observe_missing(&mut self, name: &str, now_ms: i64) -> Option<i64> {
+        let (since, observations) = self.missing.entry(name.to_string()).or_insert((now_ms, 0));
+        *observations += 1;
+        let since = *since;
+        if *observations >= TOPIC_GONE_MIN_OBSERVATIONS && now_ms - since >= TOPIC_GONE_MIN_MS {
+            self.missing.remove(name);
+            return Some(since);
+        }
+        None
+    }
+
+    /// Forget every topic that `present` says is in the cluster again.
+    fn retain_missing(&mut self, present: impl Fn(&str) -> bool) {
+        self.missing.retain(|name, _| !present(name));
+    }
 }
 
 /// The folder a run writes into.
@@ -194,7 +240,17 @@ impl ManifestPersistence {
         self.listed_keys.lock().clear();
     }
 
-    /// When a manifest save last succeeded (epoch ms).
+    /// A run starts now: the save age counts from here, not from when the
+    /// engine was built.
+    fn mark_run_started(&self) {
+        self.last_save_ok_ms.store(
+            chrono::Utc::now().timestamp_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// When a manifest save last succeeded (epoch ms; the run start before
+    /// the first).
     fn last_save_ok_ms(&self) -> i64 {
         self.last_save_ok_ms
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -671,6 +727,7 @@ impl BackupEngine {
             storage_circuit_breaker,
             shutdown_tx,
             folder_state: parking_lot::Mutex::new(None),
+            absent_topics: parking_lot::Mutex::new(AbsentTopics::default()),
         })
     }
 
@@ -713,7 +770,13 @@ impl BackupEngine {
     pub async fn run(&self) -> Result<()> {
         self.health.job_started();
 
-        let result = self.run_internal().await;
+        // The watchdog lives exactly as long as the run: it is dropped with it,
+        // and a stale save ends the run with an error the caller decides on.
+        self.manifest_persistence.mark_run_started();
+        let result = tokio::select! {
+            result = self.run_internal() => result,
+            stale = self.save_watchdog() => Err(stale),
+        };
 
         self.health.job_completed();
 
@@ -749,9 +812,19 @@ impl BackupEngine {
         let one_shot_full =
             folder_mode && !self.config.backup.as_ref().is_some_and(|b| b.continuous);
         if folder_mode {
+            if self
+                .config
+                .backup
+                .as_ref()
+                .is_some_and(|b| b.retention.is_some())
+            {
+                warn!(
+                    "backup.retention is not applied with backup.hourly_folders: a folder only \
+                     holds its hour. Remove old folders with a storage lifecycle rule"
+                );
+            }
             self.open_start_folder(one_shot_full).await?;
         }
-        self.spawn_save_watchdog();
 
         // The stored manifest is the source of truth for where every
         // partition resumes (I3). A failed read fails the run (#218).
@@ -1317,11 +1390,14 @@ impl BackupEngine {
             }
             return Ok(());
         };
-        let live: HashSet<&str> = topics_metadata.iter().map(|t| t.name.as_str()).collect();
+        // A topic found deleted or re-created has had its targets removed
+        // (`reconcile_topic_incarnations`). One that is only missing from this
+        // cycle's metadata is still waited for: marking the folder complete
+        // without it would start restore chains from a folder that lacks it.
         let behind = targets
             .iter()
             .filter(|((topic, partition), (earliest, end))| {
-                if *end <= *earliest || !live.contains(topic.as_str()) {
+                if *end <= *earliest {
                     return false;
                 }
                 let reach = self
@@ -1475,40 +1551,36 @@ impl BackupEngine {
         Ok(())
     }
 
-    /// Publish the time of the last successful manifest
-    /// save and, with `backup.max_save_age_secs`, exit the process when no
-    /// save has succeeded for longer than that (no storage, or no Kafka so no
-    /// cycle completes; hung retries would otherwise keep it alive).
-    fn spawn_save_watchdog(&self) {
-        let limit = self
+    /// Publish the time of the last successful manifest save and, with
+    /// `backup.max_save_age_secs`, resolve with an error once no save has
+    /// succeeded for longer than that (no storage, or no Kafka so no cycle
+    /// completes; hung retries would otherwise keep the run alive).
+    ///
+    /// Never resolves without a limit. `run` races it against the run, so it
+    /// stops when the run does and the run is dropped when it fires: the
+    /// library never ends the process itself, which would take an embedding
+    /// process (the operator) down with it.
+    async fn save_watchdog(&self) -> Error {
+        let limit_ms = self
             .config
             .backup
             .as_ref()
-            .and_then(|b| b.max_save_age_secs);
-        let persistence = self.manifest_persistence.clone();
-        let prom = self.prometheus_metrics.clone();
-        let backup_id = self.config.backup_id.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let last = persistence.last_save_ok_ms();
-                if let Some(ref prom) = prom {
-                    prom.set_last_manifest_save(&backup_id, last / 1000);
-                }
-                let age_ms = chrono::Utc::now().timestamp_millis() - last;
-                if let Some(limit) = limit {
-                    if age_ms > (limit as i64) * 1000 {
-                        error!(
-                            "No manifest save succeeded for {}s (backup.max_save_age_secs={}): \
-                             storage or Kafka unreachable; exiting so the run restarts",
-                            age_ms / 1000,
-                            limit
-                        );
-                        std::process::exit(1);
-                    }
-                }
+            .and_then(|b| b.max_save_age_secs)
+            .map(|secs| i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000));
+        let mut tick = tokio::time::interval(SAVE_WATCHDOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let last = self.manifest_persistence.last_save_ok_ms();
+            if let Some(ref prom) = self.prometheus_metrics {
+                prom.set_last_manifest_save(&self.config.backup_id, last / 1000);
             }
-        });
+            let age_ms = chrono::Utc::now().timestamp_millis() - last;
+            if let Some(stale) = stale_save_error(age_ms, limit_ms) {
+                error!("{}", stale);
+                return stale;
+            }
+        }
     }
 
     /// Bring offset-store checkpoints in line with the stored manifest. A
@@ -1702,9 +1774,11 @@ impl BackupEngine {
             .map(|t| (t.name, t.topic_id))
             .collect();
         let now = chrono::Utc::now().timestamp_millis();
-        let mut gone: Vec<(String, &'static str)> = Vec::new();
+        let mut gone: Vec<(String, &'static str, i64)> = Vec::new();
         {
             let mut manifest = self.manifest.lock().await;
+            let mut absent = self.absent_topics.lock();
+            absent.retain_missing(|name| cluster.contains_key(name));
             let live: Vec<(String, Option<String>)> = manifest
                 .topics
                 .iter()
@@ -1714,12 +1788,22 @@ impl BackupEngine {
             for (name, known_id) in live {
                 match cluster.get(&name) {
                     None => {
-                        if topic_is_selected(selection, &name) {
-                            if let Some(t) = manifest.live_topic_mut(&name) {
-                                t.deleted_at = Some(now);
-                            }
-                            gone.push((name, "deleted"));
+                        if !topic_is_selected(selection, &name) {
+                            continue;
                         }
+                        // Missing once is not deleted; see `AbsentTopics`.
+                        let Some(since) = absent.observe_missing(&name, now) else {
+                            debug!(
+                                "Topic {} is missing from the cluster metadata; not marked \
+                                 deleted until that is confirmed",
+                                name
+                            );
+                            continue;
+                        };
+                        if let Some(t) = manifest.live_topic_mut(&name) {
+                            t.deleted_at = Some(since);
+                        }
+                        gone.push((name, "deleted", since));
                     }
                     Some(current_id) => match (&known_id, current_id) {
                         (Some(known), Some(current)) if known != current => {
@@ -1730,7 +1814,7 @@ impl BackupEngine {
                             next.topic_id = Some(current.clone());
                             next.first_seen = Some(now);
                             manifest.topics.push(next);
-                            gone.push((name, "re-created"));
+                            gone.push((name, "re-created", now));
                         }
                         (None, Some(current)) => {
                             if let Some(t) = manifest.live_topic_mut(&name) {
@@ -1753,13 +1837,23 @@ impl BackupEngine {
         if gone.is_empty() {
             return Ok(());
         }
-        for (name, what) in &gone {
+        for (name, what, at) in &gone {
             warn!(
-                "Topic {} was {} since the last cycle: its backed-up incarnation is kept and \
-                 marked deleted_at={} (a restore to a later point skips it)",
-                name, what, now
+                "Topic {} was {}: its backed-up incarnation is kept and marked deleted_at={} \
+                 (a restore to a later point skips it)",
+                name, what, at
             );
             self.forget_topic_positions(name).await?;
+            // The offsets its full pass was to reach belong to a topic that
+            // is gone; the folder no longer waits for them.
+            if let Some(targets) = self
+                .folder_state
+                .lock()
+                .as_mut()
+                .and_then(|f| f.targets.as_mut())
+            {
+                targets.retain(|(topic, _), _| topic != name);
+            }
         }
         self.save_manifest().await
     }
@@ -3476,7 +3570,23 @@ fn merge_manifests(mut existing: BackupManifest, current: BackupManifest) -> Bac
     existing
 }
 
-/// Simple glob pattern matching (supports * and ?)
+/// How often the save watchdog looks at the last successful manifest save.
+const SAVE_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The error of a run whose last successful manifest save is `age_ms` old,
+/// when that is over `limit_ms` (`backup.max_save_age_secs`).
+fn stale_save_error(age_ms: i64, limit_ms: Option<i64>) -> Option<Error> {
+    let limit_ms = limit_ms?;
+    (age_ms > limit_ms).then(|| {
+        Error::Storage(crate::error::StorageError::Backend(format!(
+            "no manifest save succeeded for {}s (backup.max_save_age_secs={}): storage or \
+             Kafka unreachable; the backup run is stopped so it can be restarted",
+            age_ms / 1000,
+            limit_ms / 1000
+        )))
+    })
+}
+
 /// An error a partition task gets when its topic is gone:
 /// UNKNOWN_TOPIC_OR_PARTITION (3) from the broker, or no such partition in
 /// the cluster metadata.
@@ -3500,6 +3610,7 @@ fn topic_is_selected(selection: &TopicSelection, name: &str) -> bool {
     included && !excluded
 }
 
+/// Simple glob pattern matching (supports * and ?)
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let text_chars: Vec<char> = text.chars().collect();
@@ -6476,6 +6587,70 @@ mod incarnation_tests {
         assert!(is_vanished_topic_error(&gone));
         assert!(!is_vanished_topic_error(&other));
         assert!(!is_vanished_topic_error(&Error::Config("x".to_string())));
+    }
+
+    /// One metadata response without a topic used to mark it deleted and drop
+    /// its resume positions; a topic that was only left out for a moment
+    /// (topic-level error, lagging broker, ACL change) was then read again
+    /// from its first offset.
+    #[test]
+    fn a_topic_missing_from_the_metadata_is_gone_only_once_confirmed() {
+        let mut absent = AbsentTopics::default();
+        let t0 = 1_000_000;
+        assert_eq!(absent.observe_missing("t", t0), None);
+        // Many misses in a short time are still one short outage.
+        assert_eq!(absent.observe_missing("t", t0 + 1_000), None);
+        assert_eq!(absent.observe_missing("t", t0 + 2_000), None);
+        assert_eq!(
+            absent.observe_missing("t", t0 + TOPIC_GONE_MIN_MS - 1),
+            None
+        );
+        // Confirmed: gone since the first miss, not since the confirmation.
+        assert_eq!(
+            absent.observe_missing("t", t0 + TOPIC_GONE_MIN_MS),
+            Some(t0)
+        );
+        // A later absence starts over.
+        assert_eq!(
+            absent.observe_missing("t", t0 + 2 * TOPIC_GONE_MIN_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_gap_between_two_metadata_reads_is_not_enough() {
+        let mut absent = AbsentTopics::default();
+        assert_eq!(absent.observe_missing("t", 0), None);
+        assert_eq!(absent.observe_missing("t", 10 * TOPIC_GONE_MIN_MS), None);
+        assert_eq!(
+            absent.observe_missing("t", 10 * TOPIC_GONE_MIN_MS + 1),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_topic_that_is_back_is_no_longer_missing() {
+        let mut absent = AbsentTopics::default();
+        absent.observe_missing("t", 0);
+        absent.observe_missing("t", 1);
+        absent.observe_missing("u", 1);
+        absent.retain_missing(|name| name == "t");
+        // "t" starts over; "u" keeps its two misses to go.
+        assert_eq!(absent.observe_missing("t", TOPIC_GONE_MIN_MS), None);
+        assert_eq!(absent.observe_missing("u", TOPIC_GONE_MIN_MS), None);
+        assert_eq!(absent.observe_missing("u", TOPIC_GONE_MIN_MS + 1), Some(1));
+    }
+
+    /// `backup.max_save_age_secs` ends the run with an error; it used to call
+    /// `std::process::exit` from a detached task that outlived the run.
+    #[test]
+    fn a_stale_manifest_save_is_an_error_only_over_the_limit() {
+        assert!(stale_save_error(i64::MAX, None).is_none());
+        assert!(stale_save_error(60_000, Some(60_000)).is_none());
+        let stale = stale_save_error(61_500, Some(60_000)).unwrap();
+        let message = stale.to_string();
+        assert!(message.contains("61s"), "{message}");
+        assert!(message.contains("max_save_age_secs=60"), "{message}");
     }
 
     #[test]

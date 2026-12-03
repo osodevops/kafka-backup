@@ -1193,7 +1193,7 @@ impl RestoreEngine {
             )
             .await?;
             self.health.mark_healthy("storage");
-            manifest.retain_incarnations_at(at);
+            warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
             info!(
                 "Loaded hourly-folder chain up to {} (consumer groups from {}): {} topics, {} total records",
                 at,
@@ -1220,7 +1220,8 @@ impl RestoreEngine {
         let mut manifest: BackupManifest = serde_json::from_slice(&data)?;
         // Only the incarnation of each topic that existed
         // at the restore point; topics deleted before it are not restored.
-        manifest.retain_incarnations_at(restore_point(self.config.restore.as_ref()));
+        let at = restore_point(self.config.restore.as_ref());
+        warn_on_skipped_topics(&manifest.retain_incarnations_at(at), at);
         info!(
             "Loaded manifest: {} topics, {} total records",
             manifest.topics.len(),
@@ -3280,4 +3281,17 @@ pub(crate) fn restore_point(options: Option<&crate::config::RestoreOptions>) -> 
     options
         .and_then(|o| o.time_window_end)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+}
+
+/// Say which topics a restore to `at_ms` leaves out because the backup found
+/// them deleted by then, and how to get them back.
+pub(crate) fn warn_on_skipped_topics(skipped: &[(String, i64)], at_ms: i64) {
+    for (topic, deleted_at) in skipped {
+        warn!(
+            "Topic {} is not restored: the backup found it deleted at {} (epoch ms), at or \
+             before the restore point {}. To restore it, set restore.time_window_end to a \
+             time before {}",
+            topic, deleted_at, at_ms, deleted_at
+        );
+    }
 }

@@ -73,11 +73,11 @@ pub struct KafkaClient {
     /// Number of live KIP-368 re-auth tasks for this client.
     pub(super) live_reauth_tasks: Arc<AtomicUsize>,
 
-    /// The highest version of every API the connected
-    /// broker advertises (ApiVersions, sent on every connect). A request is
-    /// sent at the lower of the built-in version and this one; empty until
-    /// the first connect.
-    broker_max_versions: Arc<std::sync::Mutex<HashMap<i16, i16>>>,
+    /// The `(min, max)` version of every API the connected broker advertises
+    /// (ApiVersions, sent on every connect). A request is sent at the lower
+    /// of the built-in version and the broker's maximum; empty until the
+    /// first connect.
+    broker_versions: Arc<std::sync::Mutex<HashMap<i16, (i16, i16)>>>,
 }
 
 /// Coordinator node id -> (address, client).
@@ -165,7 +165,7 @@ impl KafkaClient {
             connection_generation: Arc::new(AtomicU64::new(0)),
             reauth_timing: ReauthTiming::DEFAULT,
             live_reauth_tasks: Arc::new(AtomicUsize::new(0)),
-            broker_max_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            broker_versions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -784,13 +784,29 @@ impl KafkaClient {
             );
             return Ok(());
         }
-        let advertised: HashMap<i16, i16> = response
+        let advertised: HashMap<i16, (i16, i16)> = response
             .api_keys
             .iter()
-            .map(|api| (api.api_key, api.max_version))
+            .map(|api| (api.api_key, (api.min_version, api.max_version)))
             .collect();
+        // The built-in version is the highest this client speaks. A broker
+        // whose minimum is above it shares no version with the client: the
+        // request cannot work, and the broker answers it by closing the
+        // connection. Say so here, where the cause is known.
+        for api_key in NEGOTIATED_APIS {
+            let builtin = self.builtin_api_version(api_key);
+            if let Some(&(min, max)) = advertised.get(&(api_key as i16)) {
+                if builtin < min {
+                    warn!(
+                        "Broker {} takes {:?} v{}..v{} and this client sends at most v{}: \
+                         no common version, {:?} requests to it will fail",
+                        server, api_key, min, max, builtin, api_key
+                    );
+                }
+            }
+        }
         *self
-            .broker_max_versions
+            .broker_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = advertised;
         debug!(
@@ -813,17 +829,16 @@ impl KafkaClient {
             return self.builtin_api_version(api_key);
         }
         let builtin = self.builtin_api_version(api_key);
-        match self
-            .broker_max_versions
+        let advertised = self
+            .broker_versions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(api_key as i16))
-        {
-            Some(&max) => builtin.min(max),
-            None => builtin,
-        }
+            .copied();
+        negotiated_version(builtin, advertised)
     }
 
+    /// The highest version of `api_key` this client speaks.
     fn builtin_api_version(&self, api_key: ApiKey) -> i16 {
         // Use reasonable default versions that are widely supported
         match api_key {
@@ -1085,6 +1100,33 @@ pub(super) fn parse_broker_endpoint(entry: &str) -> (String, u16) {
     }
 }
 
+/// The APIs whose version range is checked against the broker's on connect.
+const NEGOTIATED_APIS: [ApiKey; 8] = [
+    ApiKey::Produce,
+    ApiKey::Fetch,
+    ApiKey::ListOffsets,
+    ApiKey::Metadata,
+    ApiKey::OffsetCommit,
+    ApiKey::OffsetFetch,
+    ApiKey::FindCoordinator,
+    ApiKey::CreateTopics,
+];
+
+/// The version to send for an API this client speaks up to `builtin`, given
+/// the `(min, max)` the broker advertises for it: the highest version both
+/// sides have.
+///
+/// With no common version (the broker's minimum is above `builtin`) and for
+/// an API the broker does not list, the built-in version is sent as it was
+/// before negotiation existed: there is no version that would work, and the
+/// broker's answer to this one names the problem.
+fn negotiated_version(builtin: i16, advertised: Option<(i16, i16)>) -> i16 {
+    match advertised {
+        Some((min, max)) if builtin.min(max) >= min => builtin.min(max),
+        _ => builtin,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A TLS write can return with its last records still in the rustls
@@ -1334,8 +1376,23 @@ mod tests {
         assert!(client.connection.lock().await.is_some());
 
         let pinned = client_with_produce_version(Some(8));
-        *pinned.broker_max_versions.lock().unwrap() = HashMap::from([(0, 7)]);
+        *pinned.broker_versions.lock().unwrap() = HashMap::from([(0, (0, 7))]);
         assert_eq!(pinned.produce_api_version(), 8);
+    }
+
+    #[test]
+    fn the_version_sent_is_the_highest_both_sides_have() {
+        // Redpanda 24.2 and 25.1: Produce 0..7, Metadata 0..8, ListOffsets 0..4.
+        assert_eq!(negotiated_version(8, Some((0, 7))), 7);
+        assert_eq!(negotiated_version(12, Some((0, 8))), 8);
+        assert_eq!(negotiated_version(5, Some((0, 4))), 4);
+        // A broker ahead of the client: the client's own maximum.
+        assert_eq!(negotiated_version(11, Some((4, 16))), 11);
+        assert_eq!(negotiated_version(8, Some((8, 8))), 8);
+        // No common version, or an API the broker does not list: unchanged,
+        // never a version below the broker's minimum or above the client's.
+        assert_eq!(negotiated_version(3, Some((4, 16))), 3);
+        assert_eq!(negotiated_version(8, None), 8);
     }
 
     #[test]

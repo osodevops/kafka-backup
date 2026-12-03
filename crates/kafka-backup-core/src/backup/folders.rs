@@ -12,6 +12,15 @@
 //! `<backup_id>/<YYYY-MM-DD-HH-MM-SS>.full`. Every opened folder is appended to
 //! `<backup_id>/folders.json` (`full` = it started with a full pass).
 //!
+//! `folders.json` is rewritten by every process that opens or completes a
+//! folder, and a continuous run and a one-shot full backup of the same backup
+//! set do that at the same time (on the hour, when both are scheduled there).
+//! Storage has no lock, so one of two such writes is lost. Each folder
+//! therefore also gets a marker `<backup_id>/folders/<folder>.json` that only
+//! the process writing that folder touches, and every read of the index adds
+//! the folders whose marker it does not list: a folder dropped from
+//! `folders.json` is still found, and the next write puts it back.
+//!
 //! A restore to the point T reads the chain: the last full folder whose full
 //! pass completed at or before T (else the first folder), every folder after
 //! it opened at or before T, and the first folder opened after T (it holds
@@ -30,6 +39,9 @@ use crate::{Error, Result};
 
 /// Name of the folder index under `<backup_id>/`.
 pub const FOLDERS_INDEX: &str = "folders.json";
+
+/// Directory under `<backup_id>/` of the per-folder markers.
+pub const FOLDER_MARKERS: &str = "folders";
 
 /// Suffix of a one-shot full folder name (`<YYYY-MM-DD-HH-MM-SS>.full`).
 pub const FULL_SUFFIX: &str = ".full";
@@ -106,52 +118,114 @@ pub fn parse_folder(folder: &str) -> Option<FolderEntry> {
     })
 }
 
-/// The folders of `backup_id`, oldest first: from `folders.json`, else from a
-/// listing of the folder manifests.
-pub async fn read_index(storage: &dyn StorageBackend, backup_id: &str) -> Result<Vec<FolderEntry>> {
-    let key = format!("{backup_id}/{FOLDERS_INDEX}");
-    let mut entries: Vec<FolderEntry> = match get_if_exists(storage, &key).await? {
+fn index_key(backup_id: &str) -> String {
+    format!("{backup_id}/{FOLDERS_INDEX}")
+}
+
+fn marker_key(backup_id: &str, folder: &str) -> String {
+    format!("{backup_id}/{FOLDER_MARKERS}/{folder}.json")
+}
+
+/// `folders.json` plus every folder that only its marker knows, or whose
+/// marker may know more (the completion of a full pass). Unsorted.
+async fn load_entries(storage: &dyn StorageBackend, backup_id: &str) -> Result<Vec<FolderEntry>> {
+    let mut entries: Vec<FolderEntry> = match get_if_exists(storage, &index_key(backup_id)).await? {
         Some(data) => serde_json::from_slice(&data)?,
-        None => {
-            let prefix = format!("{backup_id}/");
-            storage
-                .list(&prefix)
-                .await?
-                .into_iter()
-                .filter_map(|k| {
-                    let rest = k.strip_prefix(&prefix)?;
-                    let folder = rest.strip_suffix("/manifest.json")?;
-                    parse_folder(folder)
-                })
-                .collect()
-        }
+        None => Vec::new(),
     };
-    entries.sort_by(|a, b| a.opened_at.cmp(&b.opened_at).then(a.folder.cmp(&b.folder)));
-    entries.dedup_by(|a, b| a.folder == b.folder);
+    let prefix = format!("{backup_id}/{FOLDER_MARKERS}/");
+    for key in storage.list(&prefix).await? {
+        let Some(folder) = key
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let listed = entries.iter().position(|e| e.folder == folder);
+        // The index is trusted for a folder it lists, except a full folder
+        // without a completion time: that update may be the lost one.
+        if listed.is_some_and(|idx| !entries[idx].full || entries[idx].complete_at.is_some()) {
+            continue;
+        }
+        let Some(data) = get_if_exists(storage, &key).await? else {
+            continue;
+        };
+        let marker: FolderEntry = serde_json::from_slice(&data)?;
+        match listed {
+            Some(idx) => entries[idx] = marker,
+            None => entries.push(marker),
+        }
+    }
     Ok(entries)
 }
 
-/// Append `entry` to `folders.json` (no-op when the folder is listed).
+fn sort_entries(entries: &mut Vec<FolderEntry>) {
+    entries.sort_by(|a, b| a.opened_at.cmp(&b.opened_at).then(a.folder.cmp(&b.folder)));
+    entries.dedup_by(|a, b| a.folder == b.folder);
+}
+
+/// The folders of `backup_id`, oldest first: from `folders.json` and the
+/// folder markers, else from a listing of the folder manifests.
+pub async fn read_index(storage: &dyn StorageBackend, backup_id: &str) -> Result<Vec<FolderEntry>> {
+    let mut entries = load_entries(storage, backup_id).await?;
+    if entries.is_empty() {
+        let prefix = format!("{backup_id}/");
+        entries = storage
+            .list(&prefix)
+            .await?
+            .into_iter()
+            .filter_map(|k| {
+                let rest = k.strip_prefix(&prefix)?;
+                let folder = rest.strip_suffix("/manifest.json")?;
+                parse_folder(folder)
+            })
+            .collect();
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+/// Write the marker of `entry` (only the process writing that folder does),
+/// then `folders.json` with every folder known now.
+async fn store_entry(
+    storage: &dyn StorageBackend,
+    backup_id: &str,
+    mut entries: Vec<FolderEntry>,
+    entry: FolderEntry,
+) -> Result<()> {
+    storage
+        .put(
+            &marker_key(backup_id, &entry.folder),
+            Bytes::from(serde_json::to_vec_pretty(&entry)?),
+        )
+        .await?;
+    match entries.iter_mut().find(|e| e.folder == entry.folder) {
+        Some(e) => *e = entry,
+        None => entries.push(entry),
+    }
+    sort_entries(&mut entries);
+    storage
+        .put(
+            &index_key(backup_id),
+            Bytes::from(serde_json::to_vec_pretty(&entries)?),
+        )
+        .await
+}
+
+/// Add `entry` to the folder index (no-op when the folder is listed).
 pub async fn append_index(
     storage: &dyn StorageBackend,
     backup_id: &str,
     entry: FolderEntry,
 ) -> Result<()> {
-    let key = format!("{backup_id}/{FOLDERS_INDEX}");
-    let mut entries: Vec<FolderEntry> = match get_if_exists(storage, &key).await? {
-        Some(data) => serde_json::from_slice(&data)?,
-        None => Vec::new(),
-    };
+    let entries = load_entries(storage, backup_id).await?;
     if entries.iter().any(|e| e.folder == entry.folder) {
         return Ok(());
     }
-    entries.push(entry);
-    storage
-        .put(&key, Bytes::from(serde_json::to_vec_pretty(&entries)?))
-        .await
+    store_entry(storage, backup_id, entries, entry).await
 }
 
-/// Mark the full pass of `folder` finished at `at_ms` in `folders.json` (a
+/// Mark the full pass of `folder` finished at `at_ms` in the folder index (a
 /// folder missing from the index is added from its name).
 pub async fn set_complete(
     storage: &dyn StorageBackend,
@@ -159,27 +233,18 @@ pub async fn set_complete(
     folder: &str,
     at_ms: i64,
 ) -> Result<()> {
-    let key = format!("{backup_id}/{FOLDERS_INDEX}");
-    let mut entries: Vec<FolderEntry> = match get_if_exists(storage, &key).await? {
-        Some(data) => serde_json::from_slice(&data)?,
-        None => Vec::new(),
+    let entries = load_entries(storage, backup_id).await?;
+    let Some(mut entry) = entries
+        .iter()
+        .find(|e| e.folder == folder)
+        .cloned()
+        .or_else(|| parse_folder(folder))
+    else {
+        return Ok(());
     };
-    match entries.iter_mut().find(|e| e.folder == folder) {
-        Some(e) => {
-            e.full = true;
-            e.complete_at = Some(at_ms);
-        }
-        None => {
-            if let Some(mut e) = parse_folder(folder) {
-                e.full = true;
-                e.complete_at = Some(at_ms);
-                entries.push(e);
-            }
-        }
-    }
-    storage
-        .put(&key, Bytes::from(serde_json::to_vec_pretty(&entries)?))
-        .await
+    entry.full = true;
+    entry.complete_at = Some(at_ms);
+    store_entry(storage, backup_id, entries, entry).await
 }
 
 async fn load_folder_manifest(
@@ -653,6 +718,131 @@ mod tests {
             vec![(0, 150, None), (0, 179, Some(151)), (180, 199, None)]
         );
         assert_eq!(p.covered_through, Some(199));
+    }
+
+    fn entry(folder: &str, opened_at: i64, full: bool) -> FolderEntry {
+        FolderEntry {
+            folder: folder.to_string(),
+            opened_at,
+            full,
+            complete_at: None,
+        }
+    }
+
+    async fn stored_index(storage: &MemoryBackend) -> Vec<FolderEntry> {
+        serde_json::from_slice(&storage.get("b/folders.json").await.unwrap()).unwrap()
+    }
+
+    /// A continuous run opening the folder of a new hour and a one-shot full
+    /// backup opening its own both read `folders.json`, add their entry and
+    /// write it back; the later write drops the other's entry. The hour would
+    /// then be missing from every restore chain, with no error.
+    #[tokio::test]
+    async fn a_folder_dropped_by_a_concurrent_index_write_is_still_found() {
+        let storage = MemoryBackend::new();
+        append_index(
+            &storage,
+            "b",
+            entry("2026-12-01-15-10-00", T0 + 15 * H, true),
+        )
+        .await
+        .unwrap();
+        // Both processes read the index now...
+        let seen_by_one_shot = storage.get("b/folders.json").await.unwrap();
+        // ...the continuous run adds the 16:00 folder...
+        append_index(
+            &storage,
+            "b",
+            entry("2026-12-01-16-00-00", T0 + 16 * H, false),
+        )
+        .await
+        .unwrap();
+        // ...and the one-shot run writes what it read plus its own folder.
+        let mut stale: Vec<FolderEntry> = serde_json::from_slice(&seen_by_one_shot).unwrap();
+        stale.push(entry("2026-12-01-16-00-01.full", T0 + 16 * H + 1000, true));
+        storage
+            .put(
+                "b/folders.json",
+                Bytes::from(serde_json::to_vec(&stale).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored_index(&storage).await.len(), 2);
+
+        let folders: Vec<_> = read_index(&storage, "b")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.folder)
+            .collect();
+        assert_eq!(
+            folders,
+            vec![
+                "2026-12-01-15-10-00",
+                "2026-12-01-16-00-00",
+                "2026-12-01-16-00-01.full"
+            ]
+        );
+
+        // The next index write puts the dropped folder back.
+        append_index(
+            &storage,
+            "b",
+            entry("2026-12-01-17-00-00", T0 + 17 * H, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_index(&storage).await.len(), 4);
+    }
+
+    /// The same race on the completion of a full pass: the index loses
+    /// `complete_at`, the folder's marker keeps it.
+    #[tokio::test]
+    async fn a_completion_dropped_by_a_concurrent_index_write_is_still_read() {
+        let storage = MemoryBackend::new();
+        append_index(
+            &storage,
+            "b",
+            entry("2026-12-01-15-10-00", T0 + 15 * H, true),
+        )
+        .await
+        .unwrap();
+        let before_completion = storage.get("b/folders.json").await.unwrap();
+        set_complete(&storage, "b", "2026-12-01-15-10-00", T0 + 15 * H + 5)
+            .await
+            .unwrap();
+        storage
+            .put("b/folders.json", before_completion)
+            .await
+            .unwrap();
+        let entries = read_index(&storage, "b").await.unwrap();
+        assert_eq!(entries[0].complete_at, Some(T0 + 15 * H + 5));
+    }
+
+    /// A backup set written before the markers existed has only
+    /// `folders.json`.
+    #[tokio::test]
+    async fn an_index_without_markers_reads_as_before() {
+        let storage = MemoryBackend::new();
+        let entries = vec![
+            entry("2026-12-01-16-00-00", T0 + 16 * H, false),
+            entry("2026-12-01-15-10-00", T0 + 15 * H, true),
+        ];
+        storage
+            .put(
+                "b/folders.json",
+                Bytes::from(serde_json::to_vec(&entries).unwrap()),
+            )
+            .await
+            .unwrap();
+        let read = read_index(&storage, "b").await.unwrap();
+        assert_eq!(read[0].folder, "2026-12-01-15-10-00");
+        assert_eq!(read.len(), 2);
+        // Completing a folder keeps the other one.
+        set_complete(&storage, "b", "2026-12-01-15-10-00", T0 + 15 * H + 5)
+            .await
+            .unwrap();
+        assert_eq!(stored_index(&storage).await.len(), 2);
     }
 
     #[test]
