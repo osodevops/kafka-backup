@@ -2046,7 +2046,7 @@ dependencies = [
  "prost-types",
  "protox",
  "protox-parse",
- "rand 0.8.8",
+ "rand 0.10.4",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
