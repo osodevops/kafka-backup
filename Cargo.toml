@@ -68,7 +68,7 @@ ring = "0.17"
 # Database
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 # SQLx permits older sys versions; enforce the patched bundled SQLite for consumers.
-libsqlite3-sys = { version = "0.39.1", default-features = false }
+libsqlite3-sys = { version = "0.40.0", default-features = false }
 
 # Object storage
 object_store = { version = "0.14", features = ["aws", "azure", "gcp", "http"] }
