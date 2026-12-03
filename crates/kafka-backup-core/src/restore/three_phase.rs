@@ -459,6 +459,19 @@ impl ThreePhaseRestore {
         &self,
         storage: &dyn crate::storage::StorageBackend,
     ) -> Result<BackupManifest> {
+        // The same hourly-folder chain as the restore engine.
+        if self
+            .config
+            .restore
+            .as_ref()
+            .is_some_and(|r| r.hourly_folders)
+        {
+            let at = super::engine::restore_point(self.config.restore.as_ref());
+            let (mut manifest, _) =
+                crate::backup::folders::load_chain(storage, &self.config.backup_id, at).await?;
+            manifest.retain_incarnations_at(at);
+            return Ok(manifest);
+        }
         let manifest_key = format!("{}/manifest.json", self.config.backup_id);
         let data = storage.get(&manifest_key).await.map_err(|e| {
             Error::BackupNotFound(format!(
@@ -466,7 +479,10 @@ impl ThreePhaseRestore {
                 self.config.backup_id, e
             ))
         })?;
-        Ok(serde_json::from_slice(&data)?)
+        let mut manifest: BackupManifest = serde_json::from_slice(&data)?;
+        // Same incarnation choice as the restore engine.
+        manifest.retain_incarnations_at(super::engine::restore_point(self.config.restore.as_ref()));
+        Ok(manifest)
     }
 }
 

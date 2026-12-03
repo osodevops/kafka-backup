@@ -348,10 +348,11 @@ pub struct ConnectionConfig {
     /// Produce API version to send, overriding the built-in default of 8
     /// (default: unset). Allowed: 7 or 8.
     ///
-    /// The client does not negotiate API versions yet, so set this for a
-    /// target broker whose maximum is lower: Redpanda advertises Produce
-    /// `0..7` and drops the connection on a version 8 request, which surfaces
-    /// as `early eof` on every produce. Versions 7 and 8 send the same
+    /// The client asks the broker for its versions
+    /// (ApiVersions) on every connect and sends the lower of 8 and the
+    /// broker's maximum, so Redpanda (Produce `0..7`) gets version 7 without
+    /// this setting. Set it only to pin a version: it wins over the
+    /// negotiated one. Versions 7 and 8 send the same
     /// request; version 8 only adds per-record error detail to the response.
     /// Versions below 7 are rejected because every batch this client
     /// produces is zstd-compressed, which brokers accept from Produce
@@ -854,6 +855,28 @@ pub struct BackupOptions {
     /// the next run. Default: 30 seconds.
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
+
+    /// Write every hour into its own folder
+    /// `<backup_id>/<YYYY-MM-DD-HH>-00-00` (UTC) with its own manifest, so a
+    /// manifest never holds more than one hour of segments. A start with no
+    /// folder for the current hour opens a full folder
+    /// `<backup_id>/<YYYY-MM-DD-HH-MM-SS>` (the start time) read from the
+    /// earliest offsets; it is marked complete once every partition is read up
+    /// to the offsets taken when it opened, and takes new records until the
+    /// hour changes. With `continuous: false` (and
+    /// `stop_at_current_offsets: true`) the run is a one-shot full backup:
+    /// it always opens a new full folder `<YYYY-MM-DD-HH-MM-SS>.full`, reads
+    /// every partition from the earliest offset up to the offsets taken at
+    /// start, marks the folder complete and exits, leaving a continuous run of
+    /// the same backup alone. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hourly_folders: bool,
+
+    /// Exit with an error when no manifest save has
+    /// succeeded for this many seconds (no storage, or no Kafka so no cycle
+    /// completes). Unset: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_save_age_secs: Option<u64>,
 }
 
 fn default_shutdown_grace_secs() -> u64 {
@@ -970,6 +993,8 @@ impl Default for BackupOptions {
             retention: None,
             circuit_breaker: CircuitBreakerSettings::default(),
             shutdown_grace_secs: default_shutdown_grace_secs(),
+            hourly_folders: false,
+            max_save_age_secs: None,
         }
     }
 }
@@ -1153,6 +1178,12 @@ pub enum RestoreCheckpointStorage {
 /// Restore-specific options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreOptions {
+    /// The backup was written with
+    /// `backup.hourly_folders`; restore from the chain of its folders up to
+    /// the restore point (`time_window_end`, else now).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hourly_folders: bool,
+
     /// Time window start (epoch milliseconds) for PITR
     #[serde(default)]
     pub time_window_start: Option<i64>,
@@ -1502,6 +1533,7 @@ fn default_restore_topic_configs() -> bool {
 impl Default for RestoreOptions {
     fn default() -> Self {
         Self {
+            hourly_folders: false,
             time_window_start: None,
             time_window_end: None,
             source_partitions: None,
@@ -1816,6 +1848,16 @@ impl BackupOptions {
                 "stop_at_current_offsets cannot be used with continuous mode. \
                  Use stop_at_current_offsets for snapshot backups (catch up and exit), \
                  or continuous for streaming replication (run forever)."
+                    .to_string(),
+            ));
+        }
+
+        // Hourly folders without continuous is a one-shot
+        // full backup, which ends at the offsets taken when it starts.
+        if self.hourly_folders && !self.continuous && !self.stop_at_current_offsets {
+            return Err(crate::Error::Config(
+                "backup.hourly_folders without continuous is a one-shot full backup and \
+                 needs stop_at_current_offsets: true"
                     .to_string(),
             ));
         }
@@ -2157,6 +2199,24 @@ backup:
         assert_eq!(opts.segment_max_records, None);
         assert_eq!(opts.segment_max_bytes, 134217728);
         assert!(opts.stop_at_current_offsets);
+    }
+
+    /// Hourly folders without continuous is a one-shot
+    /// full backup and must stop at the offsets taken at its start.
+    #[test]
+    fn one_shot_full_needs_stop_at_current_offsets() {
+        let mut opts = BackupOptions {
+            hourly_folders: true,
+            continuous: false,
+            ..Default::default()
+        };
+        let err = opts.validate().unwrap_err();
+        assert!(err.to_string().contains("stop_at_current_offsets"), "{err}");
+        opts.stop_at_current_offsets = true;
+        opts.validate().unwrap();
+        opts.continuous = true;
+        opts.stop_at_current_offsets = false;
+        opts.validate().unwrap();
     }
 
     /// Issue: `backup.rate_limit_*` was an unknown key (a warning) and the

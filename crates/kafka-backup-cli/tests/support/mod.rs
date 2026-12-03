@@ -187,8 +187,8 @@ pub fn kb_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
 
 /// A TCP listener that accepts and holds connections without speaking Kafka.
 ///
-/// For PLAINTEXT, `KafkaClient::connect` only opens a socket (no ApiVersions
-/// or Metadata request), and with an empty consumer-group set snapshot /
+/// For PLAINTEXT, `KafkaClient::connect` opens a socket and sends ApiVersions (answered below; no
+/// Metadata request), and with an empty consumer-group set snapshot /
 /// rollback / verify send no Kafka requests at all. So these commands run to
 /// completion against the sink, which lets the storage write - the step #174
 /// loses - be tested without a broker. This proves nothing about Kafka
@@ -210,13 +210,58 @@ pub fn tcp_sink() -> TcpSink {
     let connections = Arc::new(AtomicUsize::new(0));
     let counter = connections.clone();
     thread::spawn(move || {
-        let mut held = Vec::new();
         for stream in listener.incoming().flatten() {
             counter.fetch_add(1, Ordering::SeqCst);
-            held.push(stream);
+            thread::spawn(move || answer_api_versions_then_hold(stream));
         }
     });
     TcpSink { addr, connections }
+}
+
+/// `KafkaClient::connect` now sends ApiVersions; answer
+/// it (empty list: the client keeps its built-in versions) and hold the
+/// connection without answering anything else.
+fn answer_api_versions_then_hold(mut stream: std::net::TcpStream) {
+    use bytes::{BufMut, Bytes, BytesMut};
+    use kafka_protocol::messages::{ApiKey, ApiVersionsResponse, RequestHeader, ResponseHeader};
+    use kafka_protocol::protocol::{Decodable, Encodable};
+    use std::io::Write;
+    loop {
+        let mut len = [0u8; 4];
+        if stream.read_exact(&mut len).is_err() {
+            return;
+        }
+        let mut frame = vec![0u8; i32::from_be_bytes(len) as usize];
+        if stream.read_exact(&mut frame).is_err() || frame.len() < 4 {
+            return;
+        }
+        let Ok(api_key) = ApiKey::try_from(i16::from_be_bytes([frame[0], frame[1]])) else {
+            return;
+        };
+        if api_key != ApiKey::ApiVersions {
+            continue;
+        }
+        let version = i16::from_be_bytes([frame[2], frame[3]]);
+        let mut body = Bytes::from(frame);
+        let Ok(header) = RequestHeader::decode(&mut body, api_key.request_header_version(version))
+        else {
+            return;
+        };
+        let mut out = BytesMut::new();
+        out.put_i32(0);
+        ResponseHeader::default()
+            .with_correlation_id(header.correlation_id)
+            .encode(&mut out, api_key.response_header_version(version))
+            .unwrap();
+        ApiVersionsResponse::default()
+            .encode(&mut out, version)
+            .unwrap();
+        let size = (out.len() - 4) as i32;
+        out[0..4].copy_from_slice(&size.to_be_bytes());
+        if stream.write_all(&out).is_err() {
+            return;
+        }
+    }
 }
 
 /// Snapshot ID from `offset-rollback snapshot` text output.

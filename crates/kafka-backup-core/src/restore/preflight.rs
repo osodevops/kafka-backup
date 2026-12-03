@@ -369,7 +369,13 @@ pub async fn run_header_preflight(
     // Consumer-groups snapshot check (required tracking metadata for
     // auto_consumer_groups).
     let snapshot = if options.auto_consumer_groups {
-        Some(check_consumer_group_snapshot(storage, &manifest.backup_id).await)
+        // A chain manifest names the folder whose
+        // snapshot applies.
+        let snapshot_id = match &manifest.folder {
+            Some(folder) => crate::backup::folders::folder_prefix(&manifest.backup_id, folder),
+            None => manifest.backup_id.clone(),
+        };
+        Some(check_consumer_group_snapshot(storage, &snapshot_id).await)
     } else {
         None
     };

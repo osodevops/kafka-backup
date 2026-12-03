@@ -34,6 +34,9 @@ pub struct PruneCriteria {
 #[derive(Debug, Clone)]
 pub struct PartitionPrunePlan {
     pub topic: String,
+    /// The topic incarnation (topic ID) the segments
+    /// belong to; `None` for entries written before the patch.
+    pub topic_id: Option<String>,
     pub partition: i32,
     /// Segments to delete, oldest first (a prefix of the partition's list).
     pub segments: Vec<SegmentMetadata>,
@@ -105,8 +108,10 @@ pub fn plan_prune(
 
     // Per partition: the age-pruned prefix, plus the contiguous tail of
     // further prunable segments the size pass may extend into.
-    let mut prefixes: Vec<(String, i32, Vec<SegmentMetadata>)> = Vec::new();
-    let mut size_candidates: Vec<(String, i32, SegmentMetadata)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut prefixes: Vec<(String, Option<String>, i32, Vec<SegmentMetadata>)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut size_candidates: Vec<(String, Option<String>, i32, SegmentMetadata)> = Vec::new();
     let mut total_compressed: u64 = 0;
 
     for topic in &manifest.topics {
@@ -114,10 +119,21 @@ pub fn plan_prune(
             let mut segments = partition.segments.clone();
             segments.sort_by_key(|s| s.start_offset);
             total_compressed += segments.iter().map(|s| s.compressed_size).sum::<u64>();
-            let resume_offset = resume
-                .get(&(topic.name.clone(), partition.partition_id))
-                .copied();
-            let max_prunable = segments.len().saturating_sub(keep_segments);
+            // A deleted incarnation has no resume position
+            // and keeps no newest segments — retention may age all of it out.
+            let deleted = !topic.is_live();
+            let resume_offset = if deleted {
+                None
+            } else {
+                resume
+                    .get(&(topic.name.clone(), partition.partition_id))
+                    .copied()
+            };
+            let max_prunable = if deleted {
+                segments.len()
+            } else {
+                segments.len().saturating_sub(keep_segments)
+            };
 
             let safe = |segment: &SegmentMetadata| match resume_offset {
                 Some(resume) => segment.end_offset < resume,
@@ -153,12 +169,18 @@ pub fn plan_prune(
                     }
                     size_candidates.push((
                         topic.name.clone(),
+                        topic.topic_id.clone(),
                         partition.partition_id,
                         segment.clone(),
                     ));
                 }
             }
-            prefixes.push((topic.name.clone(), partition.partition_id, prefix));
+            prefixes.push((
+                topic.name.clone(),
+                topic.topic_id.clone(),
+                partition.partition_id,
+                prefix,
+            ));
         }
     }
 
@@ -167,18 +189,18 @@ pub fn plan_prune(
     if let Some(cap) = criteria.max_total_bytes {
         let age_pruned: u64 = prefixes
             .iter()
-            .flat_map(|(_, _, p)| p)
+            .flat_map(|(_, _, _, p)| p)
             .map(|s| s.compressed_size)
             .sum();
         let mut remaining_total = total_compressed.saturating_sub(age_pruned);
-        size_candidates.sort_by_key(|(_, _, s)| segment_age_basis(s));
-        for (topic, partition, segment) in size_candidates {
+        size_candidates.sort_by_key(|(_, _, _, s)| segment_age_basis(s));
+        for (topic, topic_id, partition, segment) in size_candidates {
             if remaining_total <= cap {
                 break;
             }
-            let Some((_, _, prefix)) = prefixes
+            let Some((_, _, _, prefix)) = prefixes
                 .iter_mut()
-                .find(|(t, p, _)| *t == topic && *p == partition)
+                .find(|(t, id, p, _)| *t == topic && *id == topic_id && *p == partition)
             else {
                 continue;
             };
@@ -201,7 +223,7 @@ pub fn plan_prune(
     }
 
     // Materialise partition plans.
-    for (topic, partition, segments) in prefixes {
+    for (topic, topic_id, partition, segments) in prefixes {
         if segments.is_empty() {
             continue;
         }
@@ -230,6 +252,7 @@ pub fn plan_prune(
         plan.bytes += bytes;
         plan.partitions.push(PartitionPrunePlan {
             topic,
+            topic_id,
             partition,
             segments,
             range,
@@ -244,7 +267,7 @@ pub fn apply_plan_to_manifest(manifest: &mut BackupManifest, plan: &PrunePlan) {
         let Some(topic) = manifest
             .topics
             .iter_mut()
-            .find(|t| t.name == part_plan.topic)
+            .find(|t| t.name == part_plan.topic && t.topic_id == part_plan.topic_id)
         else {
             continue;
         };
@@ -323,6 +346,7 @@ mod tests {
             covered_end_offset: None,
             control_records_skipped: 0,
             aborted_records_dropped: 0,
+            restore_from_offset: None,
         }
     }
 
@@ -533,5 +557,89 @@ mod tests {
             .exists(&plan.partitions[0].segments[0].key)
             .await
             .unwrap());
+    }
+}
+
+/// Retention over topic incarnations.
+#[cfg(test)]
+mod incarnation_tests {
+    use super::*;
+    use crate::manifest::TopicBackup;
+
+    fn seg(start: i64, end: i64, uploaded_at: i64) -> SegmentMetadata {
+        SegmentMetadata {
+            key: format!("b/topics/t/x/partition=0/segment-{start:020}.bin.zst"),
+            start_offset: start,
+            end_offset: end,
+            start_timestamp: start,
+            end_timestamp: end,
+            record_count: end - start + 1,
+            uncompressed_size: 40,
+            compressed_size: 10,
+            sha256: String::new(),
+            uploaded_at,
+            covered_start_offset: None,
+            covered_end_offset: None,
+            control_records_skipped: 0,
+            aborted_records_dropped: 0,
+            restore_from_offset: None,
+        }
+    }
+
+    fn incarnation(id: &str, deleted: Option<i64>, segments: Vec<SegmentMetadata>) -> TopicBackup {
+        let mut t = TopicBackup::new("t");
+        t.topic_id = Some(id.to_string());
+        t.deleted_at = deleted;
+        let p = t.get_or_create_partition(0);
+        for s in segments {
+            p.add_segment(s);
+        }
+        t
+    }
+
+    #[test]
+    fn a_deleted_incarnation_ages_out_completely_and_the_live_one_keeps_its_newest() {
+        let mut m = BackupManifest::new("b".to_string());
+        m.topics = vec![
+            incarnation("old", Some(150), vec![seg(0, 9, 100), seg(10, 19, 110)]),
+            incarnation("new", None, vec![seg(0, 9, 120), seg(10, 19, 130)]),
+        ];
+        let resume: HashMap<(String, i32), i64> = [(("t".to_string(), 0), 20)].into();
+        let plan = plan_prune(
+            &m,
+            &resume,
+            &PruneCriteria {
+                older_than: Some(1_000),
+                max_total_bytes: None,
+                keep_segments: 1,
+            },
+            2_000,
+            PruneReason::Retention,
+        );
+        let old = plan
+            .partitions
+            .iter()
+            .find(|p| p.topic_id.as_deref() == Some("old"))
+            .unwrap();
+        let new = plan
+            .partitions
+            .iter()
+            .find(|p| p.topic_id.as_deref() == Some("new"))
+            .unwrap();
+        assert_eq!(old.segments.len(), 2);
+        assert_eq!(new.segments.len(), 1);
+
+        apply_plan_to_manifest(&mut m, &plan);
+        let segments = |id: &str| {
+            m.topics
+                .iter()
+                .find(|t| t.topic_id.as_deref() == Some(id))
+                .unwrap()
+                .partitions[0]
+                .segments
+                .len()
+        };
+        assert_eq!(segments("old"), 0);
+        assert_eq!(segments("new"), 1);
     }
 }

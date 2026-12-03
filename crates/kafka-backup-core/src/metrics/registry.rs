@@ -170,6 +170,9 @@ pub struct PrometheusMetrics {
     /// Number of consumer group rebalances.
     pub consumer_rebalance_total: Family<BackupLabels, Counter>,
 
+    /// Unix timestamp of the last successful manifest save.
+    pub last_manifest_save_timestamp_seconds: Family<BackupLabels, Gauge>,
+
     // ========================================
     // Restore Operation Metrics
     // ========================================
@@ -294,6 +297,7 @@ impl PrometheusMetrics {
         let retries_total = Family::<RetryLabels, Counter>::default();
         let last_successful_commit = Family::<CommitLabels, Gauge>::default();
         let consumer_rebalance_total = Family::<BackupLabels, Counter>::default();
+        let last_manifest_save_timestamp_seconds = Family::<BackupLabels, Gauge>::default();
 
         // Restore Operation Metrics
         let restore_progress_percent = Family::<RestoreLabels, Gauge<f64, AtomicU64>>::default();
@@ -484,6 +488,11 @@ impl PrometheusMetrics {
             "Number of consumer group rebalances",
             consumer_rebalance_total.clone(),
         );
+        registry.register(
+            "kafka_backup_last_manifest_save_timestamp_seconds",
+            "Unix timestamp of the last successful manifest save",
+            last_manifest_save_timestamp_seconds.clone(),
+        );
 
         // Restore Operation Metrics
         registry.register(
@@ -558,6 +567,7 @@ impl PrometheusMetrics {
             retries_total,
             last_successful_commit,
             consumer_rebalance_total,
+            last_manifest_save_timestamp_seconds,
             restore_progress_percent,
             restore_eta_seconds,
             restore_throughput_records_per_sec,
@@ -925,6 +935,13 @@ impl PrometheusMetrics {
     pub fn record_rebalance(&self, backup_id: &str) {
         let labels = BackupLabels::new(backup_id);
         self.consumer_rebalance_total.get_or_create(&labels).inc();
+    }
+
+    /// Record when the manifest was last saved.
+    pub fn set_last_manifest_save(&self, backup_id: &str, unix_secs: i64) {
+        self.last_manifest_save_timestamp_seconds
+            .get_or_create(&BackupLabels::new(backup_id))
+            .set(unix_secs);
     }
 
     // ========================================

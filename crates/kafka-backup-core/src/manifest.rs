@@ -45,6 +45,24 @@ pub struct BackupManifest {
     /// aborted transactions and transaction markers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_level: Option<IsolationLevel>,
+
+    /// The folder this manifest belongs to
+    /// (`<YYYY-MM-DD-HH>-00-00` or `<YYYY-MM-DD-HH-MM-SS>.full`) when the backup
+    /// writes hourly folders; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+
+    /// A full folder whose full pass is finished: every
+    /// partition was read up to the offsets taken when the folder was opened
+    /// (a continuous folder goes on taking records after that). Only a
+    /// complete full folder starts a restore chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub complete: bool,
+
+    /// When the full pass finished (epoch ms); a restore to T
+    /// starts from the last full folder completed at or before T.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_at: Option<i64>,
 }
 
 impl BackupManifest {
@@ -59,21 +77,64 @@ impl BackupManifest {
             topics: Vec::new(),
             missing_topics: Vec::new(),
             isolation_level: None,
+            folder: None,
+            complete: false,
+            complete_at: None,
         }
     }
 
     /// Get or create a topic backup entry
+    /// The live entry of topic `name` (the one without `deleted_at`), created
+    /// when there is none. A deleted (or replaced)
+    /// incarnation of the same name is never returned, so a backup run only
+    /// ever adds to the live one.
     pub fn get_or_create_topic(&mut self, name: &str) -> &mut TopicBackup {
-        if !self.topics.iter().any(|t| t.name == name) {
-            self.topics.push(TopicBackup {
-                name: name.to_string(),
-                original_partition_count: None,
-                source_replication_factor: None,
-                configurations: BTreeMap::new(),
-                partitions: Vec::new(),
-            });
+        if !self.topics.iter().any(|t| t.name == name && t.is_live()) {
+            self.topics.push(TopicBackup::new(name));
         }
-        self.topics.iter_mut().find(|t| t.name == name).unwrap()
+        self.topics
+            .iter_mut()
+            .find(|t| t.name == name && t.is_live())
+            .unwrap()
+    }
+
+    /// The live entry of topic `name`, if any.
+    pub fn live_topic_mut(&mut self, name: &str) -> Option<&mut TopicBackup> {
+        self.topics
+            .iter_mut()
+            .find(|t| t.name == name && t.is_live())
+    }
+
+    /// Keep, per topic name, only the incarnation that existed at `at_ms`:
+    /// `first_seen <= at_ms` (unknown counts as always) and no `deleted_at`
+    /// at or before `at_ms`. Of several candidates the latest `first_seen`
+    /// wins. Names with no incarnation alive at `at_ms` are dropped, so a
+    /// restore never brings back a topic deleted before the restore point.
+    pub fn retain_incarnations_at(&mut self, at_ms: i64) {
+        let alive = |t: &TopicBackup| {
+            t.first_seen.is_none_or(|f| f <= at_ms) && t.deleted_at.is_none_or(|d| d > at_ms)
+        };
+        let mut chosen: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, topic) in self.topics.iter().enumerate() {
+            if !alive(topic) {
+                continue;
+            }
+            match chosen.get(&topic.name) {
+                Some(&prev)
+                    if self.topics[prev].first_seen.unwrap_or(i64::MIN)
+                        >= topic.first_seen.unwrap_or(i64::MIN) => {}
+                _ => {
+                    chosen.insert(topic.name.clone(), idx);
+                }
+            }
+        }
+        let keep: std::collections::HashSet<usize> = chosen.into_values().collect();
+        let mut idx = 0;
+        self.topics.retain(|_| {
+            let k = keep.contains(&idx);
+            idx += 1;
+            k
+        });
     }
 
     /// Get total record count across all segments
@@ -186,11 +247,63 @@ pub struct TopicBackup {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub configurations: BTreeMap<String, String>,
 
+    /// The Kafka topic ID of this incarnation (Metadata
+    /// v10+). A topic deleted and created again under the same name is a new
+    /// incarnation with a new ID and its own manifest entry; `None` in
+    /// manifests written before the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
+
+    /// When the backup first saw this incarnation (epoch
+    /// milliseconds); `None` = unknown (treated as "always existed").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen: Option<i64>,
+
+    /// When the backup found this incarnation gone —
+    /// deleted, or replaced by a new topic of the same name (epoch
+    /// milliseconds). A restore to a later point skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+
     /// Partitions in this topic
     pub partitions: Vec<PartitionBackup>,
 }
 
 impl TopicBackup {
+    /// An empty live entry for topic `name`.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            original_partition_count: None,
+            source_replication_factor: None,
+            configurations: BTreeMap::new(),
+            topic_id: None,
+            first_seen: None,
+            deleted_at: None,
+            partitions: Vec::new(),
+        }
+    }
+
+    /// Not marked deleted.
+    pub fn is_live(&self) -> bool {
+        self.deleted_at.is_none()
+    }
+
+    /// Whether `other` describes the same incarnation: the same name and the
+    /// same topic ID, or a pre-patch live entry without an ID that a live
+    /// entry with an ID takes over.
+    pub fn same_incarnation(&self, other: &TopicBackup) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+        match (&self.topic_id, &other.topic_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            (None, Some(_)) => self.is_live(),
+            (Some(_), None) => other.is_live(),
+        }
+    }
+
     /// Get or create a partition backup entry
     pub fn get_or_create_partition(&mut self, partition_id: i32) -> &mut PartitionBackup {
         if !self
@@ -551,9 +664,22 @@ pub struct SegmentMetadata {
     /// `read_committed` backup dropped. 0 (and omitted) otherwise.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub aborted_records_dropped: u64,
+
+    /// Set only in a restore chain (never stored): the
+    /// earlier folders of the chain already hold this segment's records below
+    /// this offset, so restore skips them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_from_offset: Option<i64>,
 }
 
 impl SegmentMetadata {
+    /// The first offset restore reads from this segment
+    /// (`restore_from_offset` when a restore chain set one).
+    pub fn effective_start(&self) -> i64 {
+        self.restore_from_offset
+            .map_or(self.start_offset, |from| from.max(self.start_offset))
+    }
+
     /// First offset accounted for by this segment (see
     /// [`covered_start_offset`](Self::covered_start_offset)).
     pub fn covered_start(&self) -> i64 {
@@ -2584,6 +2710,7 @@ mod tests {
             covered_end_offset: None,
             control_records_skipped: 0,
             aborted_records_dropped: 0,
+            restore_from_offset: None,
         }
     }
 
@@ -2882,5 +3009,101 @@ mod tests {
         assert_eq!(part.high_watermark_at_capture, Some(20));
         assert_eq!(back.total_control_records_skipped(), 3);
         assert_eq!(back.total_aborted_records_dropped(), 4);
+    }
+}
+
+/// Incarnations of one topic name.
+#[cfg(test)]
+mod incarnation_tests {
+    use super::*;
+
+    fn incarnation(
+        name: &str,
+        id: Option<&str>,
+        first: Option<i64>,
+        deleted: Option<i64>,
+    ) -> TopicBackup {
+        let mut t = TopicBackup::new(name);
+        t.topic_id = id.map(str::to_string);
+        t.first_seen = first;
+        t.deleted_at = deleted;
+        t
+    }
+
+    fn manifest(topics: Vec<TopicBackup>) -> BackupManifest {
+        let mut m = BackupManifest::new("b".to_string());
+        m.topics = topics;
+        m
+    }
+
+    #[test]
+    fn deleted_topic_is_dropped_after_its_deletion_and_kept_before() {
+        let topics = vec![incarnation("t", Some("a"), Some(100), Some(500))];
+        let mut later = manifest(topics.clone());
+        later.retain_incarnations_at(600);
+        assert!(later.topics.is_empty());
+        let mut at_deletion = manifest(topics.clone());
+        at_deletion.retain_incarnations_at(500);
+        assert!(at_deletion.topics.is_empty());
+        let mut before = manifest(topics);
+        before.retain_incarnations_at(400);
+        assert_eq!(before.topics.len(), 1);
+    }
+
+    #[test]
+    fn re_created_topic_resolves_to_the_incarnation_alive_at_the_point() {
+        let topics = vec![
+            incarnation("t", Some("old"), Some(100), Some(500)),
+            incarnation("t", Some("new"), Some(500), None),
+            incarnation("u", None, None, None),
+        ];
+        let mut before = manifest(topics.clone());
+        before.retain_incarnations_at(300);
+        let ids: Vec<_> = before.topics.iter().map(|t| t.topic_id.clone()).collect();
+        assert_eq!(ids, vec![Some("old".to_string()), None]);
+        let mut after = manifest(topics.clone());
+        after.retain_incarnations_at(700);
+        let ids: Vec<_> = after.topics.iter().map(|t| t.topic_id.clone()).collect();
+        assert_eq!(ids, vec![Some("new".to_string()), None]);
+        let mut too_early = manifest(topics);
+        too_early.retain_incarnations_at(50);
+        assert_eq!(too_early.topics.len(), 1);
+        assert_eq!(too_early.topics[0].name, "u");
+    }
+
+    #[test]
+    fn backup_writes_only_to_the_live_incarnation() {
+        let mut m = manifest(vec![incarnation("t", Some("old"), Some(1), Some(2))]);
+        let live = m.get_or_create_topic("t");
+        assert!(live.is_live());
+        assert_eq!(live.topic_id, None);
+        assert_eq!(m.topics.len(), 2);
+        assert!(m.live_topic_mut("t").is_some());
+        assert!(m.live_topic_mut("missing").is_none());
+    }
+
+    #[test]
+    fn same_incarnation_matches_by_id_and_adopts_a_pre_patch_live_entry() {
+        let a = incarnation("t", Some("a"), None, None);
+        let b = incarnation("t", Some("b"), None, None);
+        let legacy = incarnation("t", None, None, None);
+        let legacy_deleted = incarnation("t", None, None, Some(1));
+        let other = incarnation("u", Some("a"), None, None);
+        assert!(a.same_incarnation(&a.clone()));
+        assert!(!a.same_incarnation(&b));
+        assert!(legacy.same_incarnation(&a));
+        assert!(a.same_incarnation(&legacy));
+        assert!(!legacy_deleted.same_incarnation(&a));
+        assert!(!a.same_incarnation(&other));
+    }
+
+    #[test]
+    fn old_manifests_without_the_new_fields_still_parse_and_are_live() {
+        let json = r#"{"name":"t","partitions":[]}"#;
+        let t: TopicBackup = serde_json::from_str(json).unwrap();
+        assert!(t.is_live());
+        assert_eq!((t.topic_id, t.first_seen, t.deleted_at), (None, None, None));
+        let out = serde_json::to_string(&TopicBackup::new("t")).unwrap();
+        assert!(!out.contains("topic_id") && !out.contains("deleted_at"));
     }
 }

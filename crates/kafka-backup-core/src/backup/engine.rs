@@ -23,6 +23,7 @@ use crate::kafka::{
 };
 use crate::manifest::{
     BackupManifest, BackupRecord, OffsetGap, OffsetGapReason, PartitionBackup, SegmentMetadata,
+    TopicBackup,
 };
 use crate::metrics::{ErrorType, PerformanceMetrics, PrometheusMetrics};
 use crate::offset_headers;
@@ -30,6 +31,8 @@ use crate::offset_store::{OffsetStore, OffsetStoreConfig, SqliteOffsetStore};
 use crate::segment::format::BinaryRecord;
 use crate::segment::writer::{SegmentFlusher, SegmentWriter, SegmentWriterConfig};
 use crate::storage::{create_backend, StorageBackend};
+
+use super::folders;
 use crate::{Error, Result};
 
 /// Backup engine for backing up Kafka topics
@@ -47,6 +50,26 @@ pub struct BackupEngine {
     kafka_circuit_breaker: Arc<CircuitBreaker>,
     storage_circuit_breaker: Arc<CircuitBreaker>,
     shutdown_tx: broadcast::Sender<()>,
+    /// The current hourly-folder state (`None` without
+    /// `backup.hourly_folders`).
+    folder_state: parking_lot::Mutex<Option<FolderState>>,
+}
+
+/// The folder a run writes into.
+#[derive(Debug, Clone)]
+struct FolderState {
+    /// `<YYYY-MM-DD-HH>-00-00`, `<YYYY-MM-DD-HH-MM-SS>` (continuous start) or
+    /// `<YYYY-MM-DD-HH-MM-SS>.full` (one-shot).
+    folder: String,
+    /// A full folder: partitions with no position in it start at the
+    /// earliest offset, never at an older checkpoint.
+    full: bool,
+    /// The [earliest, end) offsets of every partition taken in the first
+    /// cycle of a full folder: its full pass is finished once each partition
+    /// has been read up to its end.
+    targets: Option<HashMap<PartitionKey, (i64, i64)>>,
+    /// The full pass is finished (marked `complete` in the manifest/index).
+    done: bool,
 }
 
 /// `(topic, partition)`.
@@ -124,6 +147,12 @@ struct ManifestPersistence {
     /// startup; their first task records a `ResumeBeyondDurable` gap when the
     /// source has already deleted the offsets it goes back for.
     healed: parking_lot::Mutex<HashSet<PartitionKey>>,
+    /// Storage prefix of the manifest (`backup_id`, or
+    /// `backup_id/<folder>` with hourly folders).
+    prefix: parking_lot::Mutex<String>,
+    /// When a manifest save last succeeded (epoch ms;
+    /// process start before the first).
+    last_save_ok_ms: std::sync::atomic::AtomicI64,
 }
 
 impl ManifestPersistence {
@@ -135,7 +164,6 @@ impl ManifestPersistence {
         offsets: Option<Arc<OffsetPersistence>>,
     ) -> Self {
         Self {
-            backup_id,
             storage,
             manifest,
             save_lock: Mutex::new(()),
@@ -146,7 +174,30 @@ impl ManifestPersistence {
             durable: parking_lot::Mutex::new(HashMap::new()),
             listed_keys: parking_lot::Mutex::new(HashSet::new()),
             healed: parking_lot::Mutex::new(HashSet::new()),
+            prefix: parking_lot::Mutex::new(backup_id.clone()),
+            last_save_ok_ms: std::sync::atomic::AtomicI64::new(
+                chrono::Utc::now().timestamp_millis(),
+            ),
+            backup_id,
         }
+    }
+
+    /// The manifest's storage prefix.
+    fn prefix(&self) -> String {
+        self.prefix.lock().clone()
+    }
+
+    /// Switch to a new folder; segment keys listed for
+    /// the previous one no longer matter (new keys carry the new prefix).
+    fn set_prefix(&self, prefix: String) {
+        *self.prefix.lock() = prefix;
+        self.listed_keys.lock().clear();
+    }
+
+    /// When a manifest save last succeeded (epoch ms).
+    fn last_save_ok_ms(&self) -> i64 {
+        self.last_save_ok_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Take the durable reach and listed segment keys from the manifest
@@ -157,6 +208,11 @@ impl ManifestPersistence {
         for topic in &stored.topics {
             for partition in &topic.partitions {
                 keys.extend(partition.segments.iter().map(|s| s.key.clone()));
+                // Only the live incarnation tells where a
+                // partition resumes; a deleted one's offsets are another topic's.
+                if !topic.is_live() {
+                    continue;
+                }
                 if let Some(reach) = partition.reach() {
                     let entry = DurableReach {
                         reach,
@@ -177,6 +233,22 @@ impl ManifestPersistence {
 
     fn durable_reach(&self, key: &PartitionKey) -> Option<DurableReach> {
         self.durable.lock().get(key).copied()
+    }
+
+    /// Forget every resume position of topic `name` (its
+    /// incarnation is gone); returns the partitions that had one.
+    fn forget_topic(&self, name: &str) -> Vec<i32> {
+        let mut partitions: Vec<i32> = Vec::new();
+        self.durable.lock().retain(|(t, p), _| {
+            let gone = t == name;
+            if gone {
+                partitions.push(*p);
+            }
+            !gone
+        });
+        self.pending.lock().retain(|(t, _), _| t != name);
+        self.healed.lock().retain(|(t, _)| t != name);
+        partitions
     }
 
     fn durable_reaches(&self) -> HashMap<PartitionKey, DurableReach> {
@@ -315,7 +387,7 @@ impl ManifestPersistence {
         };
 
         let saved = async {
-            save_manifest_snapshot(self.storage.as_ref(), &self.backup_id, snapshot).await?;
+            save_manifest_snapshot(self.storage.as_ref(), &self.prefix(), snapshot).await?;
             failpoint!("backup::manifest_put::after");
             Ok(())
         }
@@ -324,6 +396,10 @@ impl ManifestPersistence {
             self.restage(staged);
             return Err(e);
         }
+        self.last_save_ok_ms.store(
+            chrono::Utc::now().timestamp_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         {
             let mut durable = self.durable.lock();
@@ -594,6 +670,7 @@ impl BackupEngine {
             kafka_circuit_breaker,
             storage_circuit_breaker,
             shutdown_tx,
+            folder_state: parking_lot::Mutex::new(None),
         })
     }
 
@@ -662,6 +739,20 @@ impl BackupEngine {
             }
         }
 
+        // Pick the folder this run writes into.
+        // Without continuous, a one-shot full backup.
+        let folder_mode = self
+            .config
+            .backup
+            .as_ref()
+            .is_some_and(|b| b.hourly_folders);
+        let one_shot_full =
+            folder_mode && !self.config.backup.as_ref().is_some_and(|b| b.continuous);
+        if folder_mode {
+            self.open_start_folder(one_shot_full).await?;
+        }
+        self.spawn_save_watchdog();
+
         // The stored manifest is the source of truth for where every
         // partition resumes (I3). A failed read fails the run (#218).
         let isolation = self
@@ -673,6 +764,19 @@ impl BackupEngine {
         if let Some(stored) = self.load_stored_manifest().await? {
             warn_on_isolation_change(&self.config.backup_id, stored.isolation_level, isolation);
             self.manifest_persistence.seed(&stored);
+            // Know the live incarnations of earlier runs,
+            // so a topic deleted or re-created while no run was up is noticed.
+            let mut manifest = self.manifest.lock().await;
+            for topic in stored.topics.iter().filter(|t| t.is_live()) {
+                if manifest.live_topic_mut(&topic.name).is_none() {
+                    let mut skeleton = TopicBackup::new(&topic.name);
+                    skeleton.topic_id = topic.topic_id.clone();
+                    skeleton.first_seen = topic.first_seen;
+                    skeleton.original_partition_count = topic.original_partition_count;
+                    skeleton.source_replication_factor = topic.source_replication_factor;
+                    manifest.topics.push(skeleton);
+                }
+            }
         }
         self.reconcile_checkpoints().await?;
 
@@ -718,6 +822,11 @@ impl BackupEngine {
         info!("{}", describe_offset_headers(&backup_opts));
         info!("{}", describe_isolation_level(backup_opts.isolation_level));
 
+        // Topic shape (partition count, replication
+        // factor) this process has already published to the stored manifest.
+        let mut published_topics: HashMap<String, (i32, Option<i16>, Option<String>)> =
+            HashMap::new();
+
         // Run backup loop
         loop {
             // Re-discover topics at the start of every cycle so that topics created
@@ -725,6 +834,13 @@ impl BackupEngine {
             // The Metadata request is a single bulk call and costs only a few milliseconds
             // — negligible compared to poll_interval_ms (Issue #29 optimisation preserved).
             let topics_metadata = self.resolve_topics(&source.topics, &backup_opts).await?;
+            // Mark gone incarnations, start new ones.
+            self.reconcile_topic_incarnations(&source.topics).await?;
+            // A new full folder takes the offsets its full
+            // pass ends at before its first cycle reads anything.
+            if folder_mode {
+                self.check_full_pass(&topics_metadata).await?;
+            }
 
             if topics_metadata.is_empty() {
                 warn!("No topics matched the configured patterns — skipping cycle");
@@ -801,20 +917,32 @@ impl BackupEngine {
                 // Record the real partition count from Kafka metadata so restore can
                 // recreate the topic correctly even when some partitions are empty
                 // and therefore have no segments in the manifest (Issue #67 bug 4).
+                let replication_factor = topic_meta
+                    .partitions
+                    .first()
+                    .map(|partition| partition.replica_nodes.len() as i16);
                 {
                     let mut manifest = self.manifest.lock().await;
                     let topic_entry = manifest.get_or_create_topic(topic);
                     topic_entry.original_partition_count = Some(partitions.len() as i32);
-                    topic_entry.source_replication_factor = topic_meta
-                        .partitions
-                        .first()
-                        .map(|partition| partition.replica_nodes.len() as i16);
+                    topic_entry.source_replication_factor = replication_factor;
                 }
 
                 // Publish metadata before any partition task for this topic can
                 // upload segments. A hard kill after a segment upload cannot run
                 // cleanup, so the manifest must already be discoverable.
-                self.save_manifest().await?;
+                // Only when this process has not
+                // published the topic yet or its partition count / replication
+                // factor changed; later cycles rely on the end-of-cycle save.
+                let topic_shape = (
+                    partitions.len() as i32,
+                    replication_factor,
+                    topic_meta.topic_id.clone(),
+                );
+                if published_topics.get(topic) != Some(&topic_shape) {
+                    self.save_manifest().await?;
+                    published_topics.insert(topic.clone(), topic_shape);
+                }
 
                 // Spawn a task for each partition (limited by semaphore)
                 // NOTE: The semaphore is acquired INSIDE the spawned task, not before
@@ -832,6 +960,7 @@ impl BackupEngine {
 
                     let ctx = BackupPartitionContext {
                         topic: topic.to_string(),
+                        topic_id: topic_meta.topic_id.clone(),
                         partition,
                         router: Arc::clone(&self.router) as Arc<dyn PartitionFetcher>,
                         storage: self.storage.clone(),
@@ -850,6 +979,8 @@ impl BackupEngine {
                         resume_beyond_durable: self
                             .manifest_persistence
                             .take_healed(&(topic.clone(), partition)),
+                        key_prefix: self.manifest_persistence.prefix(),
+                        from_earliest: self.folder_state.lock().as_ref().is_some_and(|f| f.full),
                     };
 
                     tasks.spawn(async move {
@@ -917,10 +1048,16 @@ impl BackupEngine {
 
             let total_tasks = results.len();
             let mut error_count = 0;
+            // Failures that may only mean the topic was
+            // deleted (or re-created) while the cycle ran; judged below.
+            let mut vanished: Vec<(String, i32, Error)> = Vec::new();
             for result in results {
                 match result {
                     Ok((topic, partition, Ok(_))) => {
                         debug!("Completed backup of {}:{}", topic, partition);
+                    }
+                    Ok((topic, partition, Err(e))) if is_vanished_topic_error(&e) => {
+                        vanished.push((topic, partition, e));
                     }
                     Ok((topic, partition, Err(e))) => {
                         error!("Error backing up {}:{}: {}", topic, partition, e);
@@ -940,6 +1077,50 @@ impl BackupEngine {
                             prom.record_error(&self.config.backup_id, ErrorType::Unknown);
                         }
                     }
+                }
+            }
+
+            if !vanished.is_empty() {
+                let cluster: HashMap<String, Option<String>> = self
+                    .router
+                    .fetch_metadata(None)
+                    .await?
+                    .into_iter()
+                    .map(|t| (t.name, t.topic_id))
+                    .collect();
+                let mut skipped = 0usize;
+                for (topic, partition, e) in vanished {
+                    let known_id = self
+                        .manifest
+                        .lock()
+                        .await
+                        .live_topic_mut(&topic)
+                        .and_then(|t| t.topic_id.clone());
+                    let gone = match cluster.get(&topic) {
+                        None => true,
+                        Some(current) => known_id.is_some() && current != &known_id,
+                    };
+                    if gone {
+                        warn!(
+                            "{}:{}: topic deleted or re-created during the cycle, partition skipped: {}",
+                            topic, partition, e
+                        );
+                        skipped += 1;
+                    } else {
+                        error!("Error backing up {}:{}: {}", topic, partition, e);
+                        error_count += 1;
+                        self.metrics.record_error();
+                        if let Some(ref prom) = self.prometheus_metrics {
+                            prom.record_error(&self.config.backup_id, ErrorType::from_error(&e));
+                        }
+                    }
+                }
+                if skipped > 0 {
+                    warn!(
+                        "{} partition task(s) skipped: their topics were deleted or re-created during the cycle",
+                        skipped
+                    );
+                    self.reconcile_topic_incarnations(&source.topics).await?;
                 }
             }
 
@@ -976,7 +1157,9 @@ impl BackupEngine {
             // segments from this backup set. Runs each cycle in continuous
             // mode, once for one-shot/snapshot runs. Non-fatal: a failed
             // prune must not fail the backup that just succeeded.
-            if let Some(retention) = &backup_opts.retention {
+            // With hourly folders a folder only holds its
+            // hour; old folders are removed by the bucket lifecycle / db-ops.
+            if let Some(retention) = backup_opts.retention.as_ref().filter(|_| !folder_mode) {
                 if let Err(e) = self.apply_retention(retention).await {
                     warn!("Retention prune failed (non-fatal): {}", e);
                 }
@@ -987,6 +1170,14 @@ impl BackupEngine {
                 if let Err(e) = self.snapshot_consumer_groups().await {
                     warn!("Consumer group snapshot failed (non-fatal): {}", e);
                 }
+            }
+
+            if folder_mode {
+                self.check_full_pass(&topics_metadata).await?;
+            }
+            if folder_mode && !one_shot_full {
+                self.rotate_folder_if_hour_changed(&mut published_topics)
+                    .await?;
             }
 
             // If not continuous, exit after one pass
@@ -1004,6 +1195,10 @@ impl BackupEngine {
             }
         }
 
+        if one_shot_full {
+            self.complete_one_shot_full().await?;
+        }
+
         self.finalize().await?;
 
         if backup_opts.stop_at_current_offsets {
@@ -1019,7 +1214,301 @@ impl BackupEngine {
 
     /// The manifest stored by earlier runs, or `None` for a new backup set.
     async fn load_stored_manifest(&self) -> Result<Option<BackupManifest>> {
-        load_stored_manifest(self.storage.as_ref(), &self.config.backup_id).await
+        // The current folder's manifest with hourly folders.
+        load_stored_manifest(self.storage.as_ref(), &self.manifest_persistence.prefix()).await
+    }
+
+    /// At start, continue the folder of the current hour
+    /// when it exists, else open a full folder named by the start time, read
+    /// from the earliest offsets.
+    /// A one-shot full backup always opens a new full
+    /// folder `<start time>.full` and never looks at the hourly ones.
+    async fn open_start_folder(&self, one_shot_full: bool) -> Result<()> {
+        let base = self.config.backup_id.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = folders::hourly_folder(now);
+        let has_hour = if one_shot_full {
+            false
+        } else {
+            let entries = folders::read_index(self.storage.as_ref(), &base).await?;
+            let hour_manifest = format!("{}/manifest.json", folders::folder_prefix(&base, &hour));
+            entries.iter().any(|e| e.folder == hour)
+                || crate::storage::get_if_exists(self.storage.as_ref(), &hour_manifest)
+                    .await?
+                    .is_some()
+        };
+        let (folder, full) = if has_hour {
+            (hour, false)
+        } else if one_shot_full {
+            (folders::full_folder(now), true)
+        } else {
+            (folders::start_folder(now), true)
+        };
+        self.manifest_persistence
+            .set_prefix(folders::folder_prefix(&base, &folder));
+        self.manifest.lock().await.folder = Some(folder.clone());
+        *self.folder_state.lock() = Some(FolderState {
+            folder: folder.clone(),
+            full,
+            targets: None,
+            done: false,
+        });
+        folders::append_index(
+            self.storage.as_ref(),
+            &base,
+            folders::FolderEntry {
+                folder: folder.clone(),
+                opened_at: now,
+                full,
+                complete_at: None,
+            },
+        )
+        .await?;
+        if one_shot_full {
+            info!(
+                "Hourly folders: one-shot full backup into folder {} (every partition \
+                 from its earliest offset up to the offsets taken at start)",
+                folder
+            );
+        } else if full {
+            info!(
+                "Hourly folders: no folder for the current hour, opened full folder {} \
+                 (every partition read from its earliest offset)",
+                folder
+            );
+        } else {
+            info!("Hourly folders: continuing folder {}", folder);
+        }
+        Ok(())
+    }
+
+    /// In a full folder whose full pass is not finished,
+    /// take the [earliest, end) offsets of every partition once (the first
+    /// cycle), then after every cycle check them: when each partition has been
+    /// read up to its end (or is empty, or its topic is gone), mark the folder
+    /// complete in its manifest and in the index. The run goes on writing into
+    /// the folder until the hour changes.
+    async fn check_full_pass(&self, topics_metadata: &[TopicMetadata]) -> Result<()> {
+        let Some(state) = self.folder_state.lock().clone() else {
+            return Ok(());
+        };
+        if !state.full || state.done {
+            return Ok(());
+        }
+        let Some(targets) = state.targets else {
+            let isolation = self
+                .config
+                .backup
+                .as_ref()
+                .map(|b| b.isolation_level)
+                .unwrap_or_default();
+            let offsets = self
+                .router
+                .batch_get_all_offsets(&all_partitions(topics_metadata), isolation)
+                .await?;
+            info!(
+                "Hourly folders: the full pass of folder {} ends at the offsets of {} partitions \
+                 taken now",
+                state.folder,
+                offsets.len()
+            );
+            if let Some(s) = self.folder_state.lock().as_mut() {
+                s.targets = Some(offsets);
+            }
+            return Ok(());
+        };
+        let live: HashSet<&str> = topics_metadata.iter().map(|t| t.name.as_str()).collect();
+        let behind = targets
+            .iter()
+            .filter(|((topic, partition), (earliest, end))| {
+                if *end <= *earliest || !live.contains(topic.as_str()) {
+                    return false;
+                }
+                let reach = self
+                    .manifest_persistence
+                    .durable_reach(&(topic.clone(), *partition))
+                    .map(|d| d.reach);
+                reach.is_none_or(|r| r < end - 1)
+            })
+            .count();
+        if behind > 0 {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let mut manifest = self.manifest.lock().await;
+            manifest.complete = true;
+            manifest.complete_at = Some(now);
+        }
+        self.manifest_persistence.save_now().await?;
+        folders::set_complete(
+            self.storage.as_ref(),
+            &self.config.backup_id,
+            &state.folder,
+            now,
+        )
+        .await?;
+        if let Some(s) = self.folder_state.lock().as_mut() {
+            s.done = true;
+        }
+        info!(
+            "Hourly folders: full pass of folder {} complete ({} partitions read up to the \
+             offsets taken when it started)",
+            state.folder,
+            targets.len()
+        );
+        Ok(())
+    }
+
+    /// A one-shot full backup reached the offsets taken
+    /// at its start on every partition: mark its folder complete (unless the
+    /// per-cycle check already did) in its manifest and in the index (which
+    /// also lists the folder again if a concurrent index write dropped it).
+    async fn complete_one_shot_full(&self) -> Result<()> {
+        let Some(state) = self.folder_state.lock().clone() else {
+            return Ok(());
+        };
+        if !state.done {
+            let now = chrono::Utc::now().timestamp_millis();
+            {
+                let mut manifest = self.manifest.lock().await;
+                manifest.complete = true;
+                manifest.complete_at = Some(now);
+            }
+            self.manifest_persistence.save_now().await?;
+            folders::set_complete(
+                self.storage.as_ref(),
+                &self.config.backup_id,
+                &state.folder,
+                now,
+            )
+            .await?;
+        }
+        info!(
+            "Hourly folders: one-shot full folder {} complete",
+            state.folder
+        );
+        Ok(())
+    }
+
+    /// After a cycle, close the folder when the hour has
+    /// changed (a full folder is marked complete) and open the hourly folder
+    /// of the new hour, continuing from the same positions. The new manifest
+    /// starts with the live topics and is saved once.
+    async fn rotate_folder_if_hour_changed(
+        &self,
+        published: &mut HashMap<String, (i32, Option<i16>, Option<String>)>,
+    ) -> Result<()> {
+        let Some(state) = self.folder_state.lock().clone() else {
+            return Ok(());
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = folders::hourly_folder(now);
+        if folders::folder_hour(&state.folder) == hour {
+            return Ok(());
+        }
+        if state.full && !state.done {
+            warn!(
+                "Hourly folders: the full pass of folder {} did not reach the offsets taken \
+                 when it started before the hour changed; the folder stays incomplete and no \
+                 restore chain starts from it",
+                state.folder
+            );
+        }
+        let base = self.config.backup_id.clone();
+        {
+            let mut manifest = self.manifest.lock().await;
+            let mut next = BackupManifest::new(base.clone());
+            next.compression = manifest.compression.clone();
+            next.isolation_level = manifest.isolation_level;
+            next.source_cluster_id = manifest.source_cluster_id.clone();
+            next.source_brokers = manifest.source_brokers.clone();
+            next.folder = Some(hour.clone());
+            published.clear();
+            for topic in manifest.topics.iter().filter(|t| t.is_live()) {
+                let mut skeleton = TopicBackup::new(&topic.name);
+                skeleton.topic_id = topic.topic_id.clone();
+                skeleton.first_seen = topic.first_seen;
+                skeleton.original_partition_count = topic.original_partition_count;
+                skeleton.source_replication_factor = topic.source_replication_factor;
+                skeleton.configurations = topic.configurations.clone();
+                if let Some(count) = topic.original_partition_count {
+                    published.insert(
+                        topic.name.clone(),
+                        (
+                            count,
+                            topic.source_replication_factor,
+                            topic.topic_id.clone(),
+                        ),
+                    );
+                }
+                next.topics.push(skeleton);
+            }
+            *manifest = next;
+        }
+        let prefix = folders::folder_prefix(&base, &hour);
+        self.manifest_persistence.set_prefix(prefix.clone());
+        // A folder of this hour already in storage (clock moved back) keeps
+        // its segments: list them so nothing is written over them.
+        if let Some(stored) = load_stored_manifest(self.storage.as_ref(), &prefix).await? {
+            self.manifest_persistence.seed(&stored);
+        }
+        *self.folder_state.lock() = Some(FolderState {
+            folder: hour.clone(),
+            full: false,
+            targets: None,
+            done: false,
+        });
+        self.manifest_persistence.save_now().await?;
+        folders::append_index(
+            self.storage.as_ref(),
+            &base,
+            folders::FolderEntry {
+                folder: hour.clone(),
+                opened_at: now,
+                full: false,
+                complete_at: None,
+            },
+        )
+        .await?;
+        info!("Hourly folders: opened folder {}", hour);
+        Ok(())
+    }
+
+    /// Publish the time of the last successful manifest
+    /// save and, with `backup.max_save_age_secs`, exit the process when no
+    /// save has succeeded for longer than that (no storage, or no Kafka so no
+    /// cycle completes; hung retries would otherwise keep it alive).
+    fn spawn_save_watchdog(&self) {
+        let limit = self
+            .config
+            .backup
+            .as_ref()
+            .and_then(|b| b.max_save_age_secs);
+        let persistence = self.manifest_persistence.clone();
+        let prom = self.prometheus_metrics.clone();
+        let backup_id = self.config.backup_id.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let last = persistence.last_save_ok_ms();
+                if let Some(ref prom) = prom {
+                    prom.set_last_manifest_save(&backup_id, last / 1000);
+                }
+                let age_ms = chrono::Utc::now().timestamp_millis() - last;
+                if let Some(limit) = limit {
+                    if age_ms > (limit as i64) * 1000 {
+                        error!(
+                            "No manifest save succeeded for {}s (backup.max_save_age_secs={}): \
+                             storage or Kafka unreachable; exiting so the run restarts",
+                            age_ms / 1000,
+                            limit
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        });
     }
 
     /// Bring offset-store checkpoints in line with the stored manifest. A
@@ -1117,7 +1606,19 @@ impl BackupEngine {
             let mut manifest = self.manifest.lock().await;
             super::prune::apply_plan_to_manifest(&mut manifest, &plan);
             for part_plan in &plan.partitions {
-                let topic = manifest.get_or_create_topic(&part_plan.topic);
+                // The entry of the pruned incarnation; a
+                // deleted one only in the stored manifest needs no mirror.
+                let existing = manifest
+                    .topics
+                    .iter()
+                    .position(|t| t.name == part_plan.topic && t.topic_id == part_plan.topic_id);
+                let topic = match existing {
+                    Some(idx) => &mut manifest.topics[idx],
+                    None if part_plan.topic_id.is_none() => {
+                        manifest.get_or_create_topic(&part_plan.topic)
+                    }
+                    None => continue,
+                };
                 let partition = topic.get_or_create_partition(part_plan.partition);
                 partition.add_pruned(part_plan.range.clone());
             }
@@ -1183,6 +1684,103 @@ impl BackupEngine {
         let report = self.metrics.report();
         info!("{}", report);
 
+        Ok(())
+    }
+
+    /// Compare the live incarnations in the manifest with
+    /// the cluster. A selected topic that is no longer in the cluster, or whose
+    /// topic ID changed (deleted and created again), gets `deleted_at`; its
+    /// resume positions are dropped, so a new incarnation is read from its
+    /// start into a manifest entry of its own. Saves the manifest when
+    /// anything changed.
+    async fn reconcile_topic_incarnations(&self, selection: &TopicSelection) -> Result<()> {
+        let cluster: HashMap<String, Option<String>> = self
+            .router
+            .fetch_metadata(None)
+            .await?
+            .into_iter()
+            .map(|t| (t.name, t.topic_id))
+            .collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut gone: Vec<(String, &'static str)> = Vec::new();
+        {
+            let mut manifest = self.manifest.lock().await;
+            let live: Vec<(String, Option<String>)> = manifest
+                .topics
+                .iter()
+                .filter(|t| t.is_live())
+                .map(|t| (t.name.clone(), t.topic_id.clone()))
+                .collect();
+            for (name, known_id) in live {
+                match cluster.get(&name) {
+                    None => {
+                        if topic_is_selected(selection, &name) {
+                            if let Some(t) = manifest.live_topic_mut(&name) {
+                                t.deleted_at = Some(now);
+                            }
+                            gone.push((name, "deleted"));
+                        }
+                    }
+                    Some(current_id) => match (&known_id, current_id) {
+                        (Some(known), Some(current)) if known != current => {
+                            if let Some(t) = manifest.live_topic_mut(&name) {
+                                t.deleted_at = Some(now);
+                            }
+                            let mut next = TopicBackup::new(&name);
+                            next.topic_id = Some(current.clone());
+                            next.first_seen = Some(now);
+                            manifest.topics.push(next);
+                            gone.push((name, "re-created"));
+                        }
+                        (None, Some(current)) => {
+                            if let Some(t) = manifest.live_topic_mut(&name) {
+                                t.topic_id = Some(current.clone());
+                            }
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            for (name, id) in &cluster {
+                if manifest.live_topic_mut(name).is_none() && topic_is_selected(selection, name) {
+                    let mut next = TopicBackup::new(name);
+                    next.topic_id = id.clone();
+                    next.first_seen = Some(now);
+                    manifest.topics.push(next);
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        for (name, what) in &gone {
+            warn!(
+                "Topic {} was {} since the last cycle: its backed-up incarnation is kept and \
+                 marked deleted_at={} (a restore to a later point skips it)",
+                name, what, now
+            );
+            self.forget_topic_positions(name).await?;
+        }
+        self.save_manifest().await
+    }
+
+    /// Drop the resume positions of `name` (manifest reach
+    /// and offset-store checkpoints), so its next incarnation starts afresh.
+    async fn forget_topic_positions(&self, name: &str) -> Result<()> {
+        let partitions = self.manifest_persistence.forget_topic(name);
+        if let Some(ref offset_store) = self.offset_store {
+            let mut all: HashSet<i32> = partitions.into_iter().collect();
+            for info in offset_store.get_all_offsets(&self.config.backup_id).await? {
+                if info.topic == name {
+                    all.insert(info.partition);
+                }
+            }
+            for partition in all {
+                offset_store
+                    .set_offset(&self.config.backup_id, name, partition, -1)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1393,7 +1991,10 @@ impl BackupEngine {
         // before consuming applications have reconnected and committed offsets.
         // If no previous snapshot exists, write the empty one (first-time setup).
         if snapshot_groups.is_empty() {
-            let key = format!("{}/consumer-groups-snapshot.json", self.config.backup_id);
+            let key = format!(
+                "{}/consumer-groups-snapshot.json",
+                self.manifest_persistence.prefix()
+            );
             // An error here fails the (non-fatal) snapshot step rather than
             // reading as "no snapshot yet" and overwriting it (#218).
             if self.storage.exists(&key).await? {
@@ -1408,7 +2009,10 @@ impl BackupEngine {
             groups: snapshot_groups,
         };
 
-        let key = format!("{}/consumer-groups-snapshot.json", self.config.backup_id);
+        let key = format!(
+            "{}/consumer-groups-snapshot.json",
+            self.manifest_persistence.prefix()
+        );
         let json = serde_json::to_string_pretty(&snapshot)?;
         self.storage.put(&key, Bytes::from(json)).await?;
 
@@ -1815,6 +2419,15 @@ async fn drain_partition_tasks<T: Send + 'static>(
 /// Context for backing up a single partition
 struct BackupPartitionContext {
     topic: String,
+    /// The incarnation's topic ID; segment keys carry it,
+    /// so a re-created topic never writes over the deleted one's segments.
+    topic_id: Option<String>,
+    /// Storage prefix of segment keys (`backup_id`, or
+    /// `backup_id/<folder>` with hourly folders).
+    key_prefix: String,
+    /// In a full folder, a partition with no position in
+    /// it starts at the earliest offset.
+    from_earliest: bool,
     partition: i32,
     router: Arc<dyn PartitionFetcher>,
     storage: Arc<dyn StorageBackend>,
@@ -2383,6 +2996,11 @@ impl BackupPartitionContext {
             .manifest_persistence
             .durable_reach(&key)
             .map(|d| d.reach);
+        // A full folder reads what it has not read yet
+        // from the earliest offset, never from an older checkpoint.
+        if self.from_earliest && reach.is_none() {
+            return Ok(earliest);
+        }
         let checkpoint = match (&self.offset_store, reach) {
             // The manifest wins; the store is consulted only when it has
             // nothing for this partition.
@@ -2406,10 +3024,16 @@ impl BackupPartitionContext {
 
     fn segment_key(&self, start_offset: i64) -> String {
         let ext = extension(self.options.compression);
-        format!(
-            "{}/topics/{}/partition={}/segment-{:020}.bin{}",
-            self.backup_id, self.topic, self.partition, start_offset, ext
-        )
+        match &self.topic_id {
+            Some(id) => format!(
+                "{}/topics/{}/{}/partition={}/segment-{:020}.bin{}",
+                self.key_prefix, self.topic, id, self.partition, start_offset, ext
+            ),
+            None => format!(
+                "{}/topics/{}/partition={}/segment-{:020}.bin{}",
+                self.key_prefix, self.topic, self.partition, start_offset, ext
+            ),
+        }
     }
 
     /// Record that offsets `[start_offset, end_offset)` are permanently missing
@@ -2722,13 +3346,36 @@ fn merge_manifests(mut existing: BackupManifest, current: BackupManifest) -> Bac
     if current.isolation_level.is_some() {
         existing.isolation_level = current.isolation_level;
     }
+    // The folder header comes from the running process,
+    // and a full folder once closed stays complete.
+    if current.folder.is_some() {
+        existing.folder = current.folder.clone();
+    }
+    existing.complete |= current.complete;
+    if existing.complete_at.is_none() {
+        existing.complete_at = current.complete_at;
+    }
 
     for cur_topic in current.topics {
+        // Topics are matched per incarnation (name + topic
+        // ID), so a re-created topic never merges into the deleted one.
         if let Some(ex_topic) = existing
             .topics
             .iter_mut()
-            .find(|t| t.name == cur_topic.name)
+            .find(|t| t.same_incarnation(&cur_topic))
         {
+            if ex_topic.topic_id.is_none() {
+                ex_topic.topic_id = cur_topic.topic_id.clone();
+            }
+            ex_topic.first_seen = match (ex_topic.first_seen, cur_topic.first_seen) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            // Once found gone, an incarnation stays gone.
+            ex_topic.deleted_at = match (ex_topic.deleted_at, cur_topic.deleted_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             // Update partition count when the current session has fresh metadata
             if cur_topic.original_partition_count.is_some() {
                 ex_topic.original_partition_count = cur_topic.original_partition_count;
@@ -2830,6 +3477,29 @@ fn merge_manifests(mut existing: BackupManifest, current: BackupManifest) -> Bac
 }
 
 /// Simple glob pattern matching (supports * and ?)
+/// An error a partition task gets when its topic is gone:
+/// UNKNOWN_TOPIC_OR_PARTITION (3) from the broker, or no such partition in
+/// the cluster metadata.
+fn is_vanished_topic_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Kafka(KafkaError::BrokerError { code: 3, .. })
+            | Error::Kafka(KafkaError::PartitionNotAvailable { .. })
+    )
+}
+
+/// Whether topic `name` falls under the backup's
+/// include/exclude selection (internal topics are never marked).
+fn topic_is_selected(selection: &TopicSelection, name: &str) -> bool {
+    if name.starts_with("__") {
+        return false;
+    }
+    let included =
+        selection.include.is_empty() || selection.include.iter().any(|p| glob_match(p, name));
+    let excluded = selection.exclude.iter().any(|p| glob_match(p, name));
+    included && !excluded
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let text_chars: Vec<char> = text.chars().collect();
@@ -3094,7 +3764,7 @@ fn to_binary_record(record: &BackupRecord, options: &BackupOptions) -> BinaryRec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{PartitionBackup, RecordHeader, TopicBackup};
+    use crate::manifest::{PartitionBackup, RecordHeader};
 
     #[tokio::test]
     async fn error_counters_exist_before_the_initial_broker_connection() {
@@ -3511,6 +4181,7 @@ mod tests {
     fn topic_metadata(name: &str) -> TopicMetadata {
         TopicMetadata {
             name: name.to_string(),
+            topic_id: None,
             is_internal: false,
             partitions: Vec::new(),
         }
@@ -3591,6 +4262,7 @@ mod tests {
             covered_end_offset: None,
             control_records_skipped: 0,
             aborted_records_dropped: 0,
+            restore_from_offset: None,
         }
     }
 
@@ -3618,6 +4290,9 @@ mod tests {
             original_partition_count: partition_count,
             source_replication_factor: None,
             configurations: Default::default(),
+            topic_id: None,
+            first_seen: None,
+            deleted_at: None,
             partitions,
         }
     }
@@ -4376,6 +5051,30 @@ mod tests {
         assert_eq!(stored_topics(&storage).await, vec!["alpha", "beta"]);
     }
 
+    /// Closing a full folder saves `complete: true` over a
+    /// stored manifest that has none; the merge must keep the flag and the
+    /// folder name, and a later save without the flag must not clear it.
+    #[tokio::test]
+    async fn closing_a_full_folder_keeps_complete_through_the_merge() {
+        let storage = crate::storage::testing::FaultyStorage::new();
+        let mut open = manifest_with("alpha");
+        open.folder = Some("2026-12-01-21-58-50.full".to_string());
+        save_manifest_snapshot(&storage, "b", open.clone())
+            .await
+            .unwrap();
+
+        let mut closed = open.clone();
+        closed.complete = true;
+        save_manifest_snapshot(&storage, "b", closed).await.unwrap();
+        let stored = load_stored_manifest(&storage, "b").await.unwrap().unwrap();
+        assert!(stored.complete);
+        assert_eq!(stored.folder.as_deref(), Some("2026-12-01-21-58-50.full"));
+
+        save_manifest_snapshot(&storage, "b", open).await.unwrap();
+        let stored = load_stored_manifest(&storage, "b").await.unwrap().unwrap();
+        assert!(stored.complete);
+    }
+
     // ------------------------------------------------------------------
     // Checkpoint durability (I1: checkpoint <= durable point; I2: offsets.db
     // only after the manifest save that justifies it; I3: no listed key is
@@ -4889,6 +5588,9 @@ mod tests {
             .map(Arc::new);
             BackupPartitionContext {
                 topic: "t".to_string(),
+                topic_id: None,
+                key_prefix: BID.to_string(),
+                from_earliest: false,
                 partition: 0,
                 router: fetcher,
                 storage: h.storage.clone(),
@@ -5625,5 +6327,171 @@ mod tests {
             assert_eq!(part.tail_control_records_skipped, 0);
             assert_eq!(stored.total_control_records_skipped(), 1);
         }
+    }
+}
+
+/// Deleted and re-created topics in the backup.
+#[cfg(test)]
+mod incarnation_tests {
+    use super::*;
+
+    fn seg(key: &str, start: i64, end: i64) -> SegmentMetadata {
+        SegmentMetadata {
+            key: key.to_string(),
+            start_offset: start,
+            end_offset: end,
+            start_timestamp: start * 1000,
+            end_timestamp: end * 1000,
+            record_count: end - start + 1,
+            uncompressed_size: 0,
+            compressed_size: 0,
+            sha256: String::new(),
+            uploaded_at: 0,
+            covered_start_offset: None,
+            covered_end_offset: None,
+            control_records_skipped: 0,
+            aborted_records_dropped: 0,
+            restore_from_offset: None,
+        }
+    }
+
+    fn topic(
+        id: Option<&str>,
+        deleted: Option<i64>,
+        segments: Vec<SegmentMetadata>,
+    ) -> TopicBackup {
+        let mut t = TopicBackup::new("t");
+        t.topic_id = id.map(str::to_string);
+        t.deleted_at = deleted;
+        let p = t.get_or_create_partition(0);
+        for s in segments {
+            p.add_segment(s);
+        }
+        t
+    }
+
+    fn manifest(topics: Vec<TopicBackup>) -> BackupManifest {
+        let mut m = BackupManifest::new("b".to_string());
+        m.topics = topics;
+        m
+    }
+
+    #[test]
+    fn a_re_created_topic_does_not_merge_into_the_deleted_one() {
+        let existing = manifest(vec![topic(
+            Some("old"),
+            None,
+            vec![seg("b/topics/t/old/partition=0/segment-0", 0, 9)],
+        )]);
+        let current = manifest(vec![
+            topic(Some("old"), Some(500), vec![]),
+            topic(
+                Some("new"),
+                None,
+                vec![seg("b/topics/t/new/partition=0/segment-0", 0, 4)],
+            ),
+        ]);
+        let merged = merge_manifests(existing, current);
+        assert_eq!(merged.topics.len(), 2);
+        let old = merged
+            .topics
+            .iter()
+            .find(|t| t.topic_id.as_deref() == Some("old"))
+            .unwrap();
+        let new = merged
+            .topics
+            .iter()
+            .find(|t| t.topic_id.as_deref() == Some("new"))
+            .unwrap();
+        assert_eq!(old.deleted_at, Some(500));
+        assert_eq!(old.partitions[0].segments.len(), 1);
+        assert_eq!(old.partitions[0].segments[0].end_offset, 9);
+        assert!(new.is_live());
+        assert_eq!(new.partitions[0].segments[0].end_offset, 4);
+    }
+
+    #[test]
+    fn a_pre_patch_entry_takes_the_topic_id_and_stays_deleted_once_deleted() {
+        let existing = manifest(vec![topic(None, None, vec![seg("k0", 0, 9)])]);
+        let current = manifest(vec![topic(Some("a"), None, vec![seg("k1", 10, 19)])]);
+        let merged = merge_manifests(existing, current);
+        assert_eq!(merged.topics.len(), 1);
+        assert_eq!(merged.topics[0].topic_id.as_deref(), Some("a"));
+        assert_eq!(merged.topics[0].partitions[0].segments.len(), 2);
+
+        let deleted = manifest(vec![topic(Some("a"), Some(7), vec![])]);
+        let stale = manifest(vec![topic(Some("a"), None, vec![])]);
+        let merged = merge_manifests(deleted, stale);
+        assert_eq!(merged.topics[0].deleted_at, Some(7));
+    }
+
+    #[test]
+    fn resume_positions_come_only_from_the_live_incarnation() {
+        let storage: Arc<dyn StorageBackend> = Arc::new(crate::storage::MemoryBackend::new());
+        let persistence = ManifestPersistence::new(
+            "b".to_string(),
+            storage,
+            Arc::new(Mutex::new(BackupManifest::new("b".to_string()))),
+            Duration::from_secs(30),
+            None,
+        );
+        let stored = manifest(vec![
+            topic(
+                Some("old"),
+                Some(5),
+                vec![seg("b/topics/t/old/partition=0/s0", 0, 99)],
+            ),
+            topic(
+                Some("new"),
+                None,
+                vec![seg("b/topics/t/new/partition=0/s0", 0, 9)],
+            ),
+        ]);
+        persistence.seed(&stored);
+        let key = ("t".to_string(), 0);
+        assert_eq!(persistence.durable_reach(&key).map(|d| d.reach), Some(9));
+        assert_eq!(persistence.forget_topic("t"), vec![0]);
+        assert_eq!(persistence.durable_reach(&key), None);
+        // Both incarnations' keys stay listed: nothing may overwrite them.
+        assert!(persistence
+            .ensure_unlisted("b/topics/t/old/partition=0/s0")
+            .is_err());
+    }
+
+    #[test]
+    fn vanished_topic_errors_are_unknown_topic_and_partition_not_available() {
+        let unknown = Error::Kafka(KafkaError::BrokerError {
+            code: 3,
+            message: "ListOffsets error for t:0: code 3".to_string(),
+        });
+        let gone = Error::Kafka(KafkaError::PartitionNotAvailable {
+            topic: "t".to_string(),
+            partition: 0,
+        });
+        let other = Error::Kafka(KafkaError::BrokerError {
+            code: 5,
+            message: "x".to_string(),
+        });
+        assert!(is_vanished_topic_error(&unknown));
+        assert!(is_vanished_topic_error(&gone));
+        assert!(!is_vanished_topic_error(&other));
+        assert!(!is_vanished_topic_error(&Error::Config("x".to_string())));
+    }
+
+    #[test]
+    fn only_selected_non_internal_topics_are_marked() {
+        let selection = TopicSelection {
+            include: vec!["orders.*".to_string()],
+            exclude: vec!["orders.skip".to_string()],
+        };
+        assert!(topic_is_selected(&selection, "orders.a"));
+        assert!(!topic_is_selected(&selection, "orders.skip"));
+        assert!(!topic_is_selected(&selection, "payments"));
+        let all = TopicSelection {
+            include: vec![],
+            exclude: vec![],
+        };
+        assert!(topic_is_selected(&all, "x"));
+        assert!(!topic_is_selected(&all, "__consumer_offsets"));
     }
 }

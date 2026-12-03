@@ -154,6 +154,11 @@ async fn serve(
                 };
                 write_response(&mut stream, api_key, version, correlation_id, &resp).await;
             }
+            // The client negotiates versions on connect.
+            ApiKey::ApiVersions => {
+                let resp = kafka_protocol::messages::ApiVersionsResponse::default();
+                write_response(&mut stream, api_key, version, correlation_id, &resp).await;
+            }
             ApiKey::Metadata => {
                 state.metadata.lock().unwrap().push(conn);
                 let resp = MetadataResponse::default();

@@ -157,12 +157,29 @@ async fn serve_connection(
             }
         }
     }
+    // Answer the ApiVersions the client sends after SASL,
+    // then drop the socket on its next request as before.
+    let _ = read_request(&mut stream).await;
 }
 
 /// Read one Kafka request frame: `(api_key, api_version, correlation_id, body)`.
 /// Returns `None` on EOF or a short read. Shared with the connection-error
 /// mock in `issue_146_connection_errors`.
+/// The client sends ApiVersions on every connect; it is
+/// answered here (empty list: the client keeps its built-in versions) and
+/// the next request is returned, so scripted mocks never see it.
 pub async fn read_request(stream: &mut TcpStream) -> Option<(ApiKey, i16, i32, Bytes)> {
+    loop {
+        let (api_key, api_version, correlation_id, body) = read_any_request(stream).await?;
+        if api_key != ApiKey::ApiVersions {
+            return Some((api_key, api_version, correlation_id, body));
+        }
+        let resp = kafka_protocol::messages::ApiVersionsResponse::default();
+        write_response(stream, api_key, api_version, correlation_id, &resp).await;
+    }
+}
+
+async fn read_any_request(stream: &mut TcpStream) -> Option<(ApiKey, i16, i32, Bytes)> {
     let mut len_buf = [0u8; 4];
     if stream.read_exact(&mut len_buf).await.is_err() {
         return None;
