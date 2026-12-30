@@ -10,6 +10,7 @@ pub mod offset_reset;
 pub mod offset_reset_bulk;
 pub mod offset_rollback;
 pub mod prune;
+pub mod read;
 pub mod registry_restore;
 pub mod restore;
 pub mod sasl_plugin;

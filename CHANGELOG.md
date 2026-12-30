@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.1] - 2026-12-30
+
+### Added
+- **`kafka-backup read` prints the messages in a backup** without a Kafka cluster ([#193](https://github.com/osodevops/kafka-backup/issues/193)): from any storage backend (`--config`, or `--path` with `--backup-id`), or from segment files (`kafka-backup read segment-*.bin.zst`). Messages are selected by topic, partition, offset, time, key or value, and printed as text or as one JSON object per line. Only the segments that can hold a match are read, in chunks of about 16 MB. The offset-tracking headers are shown as numbers. See [Read Command](docs/configuration.md#read-command).
+
 ## [0.32.0] - 2026-12-30
 
 ### Fixed

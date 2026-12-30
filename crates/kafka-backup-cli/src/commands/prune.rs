@@ -137,7 +137,7 @@ pub async fn run(
     Ok(())
 }
 
-fn parse_rfc3339_or_epoch_ms(raw: &str) -> Result<i64> {
+pub fn parse_rfc3339_or_epoch_ms(raw: &str) -> Result<i64> {
     if let Ok(ms) = raw.parse::<i64>() {
         return Ok(ms);
     }
