@@ -658,7 +658,7 @@ fn inspect_record(record: &BackupRecord, cov: &mut PartitionHeaderCoverage) {
     let mut timestamp = false;
     for header in &record.headers {
         // A null header value (`None`) carries no offset — it must not count
-        // as coverage, mirroring the restore engine's `decode_i64_header`.
+        // as coverage.
         let decodable = || header.value.as_deref().is_some_and(decodes_as_i64);
         match header.key.as_str() {
             X_ORIGINAL_OFFSET => offset = offset || decodable(),

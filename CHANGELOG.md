@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.2] - 2026-12-30
+
+### Fixed
+- **Consumer groups could be reset to the wrong offsets after restoring a topic that had itself been restored before it was backed up.** The offset mapping took each record's source offset from its first `x-original-offset` header. Such a topic already carries the header of the earlier restore, so its records were mapped under offsets of an older generation: a group could be moved past records it had not read, or back to ones it had. The mapping (`offset_report`, `reset_consumer_offsets`, `auto_consumer_groups`, `three-phase-restore`) now always uses the offset stored in the archive. Existing backups are not affected; restore them again with this version to get a correct mapping. Found while investigating [#286](https://github.com/osodevops/kafka-backup/issues/286).
+- **`include_original_offset_header: true` and `consumer_group_strategy: header-based` wrote the tracking headers twice**, once from the archive and once from the restore ([#286](https://github.com/osodevops/kafka-backup/issues/286)). Every restored record now has exactly one `x-original-offset`, `x-original-timestamp` and `x-source-partition`. A restore that an earlier version was interrupted in can still be resumed.
+
+### Changed
+- The documentation and the restore log state that the tracking header values are binary little-endian integers, which most Kafka UIs show as blank text.
+
 ## [0.31.1] - 2026-12-30
 
 ### Fixed

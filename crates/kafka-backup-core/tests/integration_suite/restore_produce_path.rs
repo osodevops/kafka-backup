@@ -100,7 +100,11 @@ pub async fn write_topic_backup(
                         offset: r.offset,
                         key: r.key.clone().map(Bytes::from),
                         value: r.value.clone().map(Bytes::from),
-                        headers: vec![],
+                        headers: r
+                            .headers
+                            .iter()
+                            .map(|h| (h.key.clone(), h.value.clone().map(Bytes::from)))
+                            .collect(),
                     })
                     .unwrap();
             }

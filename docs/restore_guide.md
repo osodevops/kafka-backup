@@ -247,7 +247,7 @@ restore:
 | `topic_mapping` | {str: str} | {} | Source to target topic mapping |
 | `consumer_group_strategy` | enum | skip | Offset handling strategy |
 | `dry_run` | bool | false | Validate without writing |
-| `include_original_offset_header` | bool | false | Add `x-original-offset` / `x-original-timestamp` / `x-source-partition` to produced records |
+| `include_original_offset_header` | bool | false | Set `x-original-offset` / `x-original-timestamp` / `x-source-partition` on produced records, in place of archived ones |
 | `strip_offset_headers` | bool | false | Remove the headers the backup added (`backup.include_offset_headers`, default on) so restored records match the source header-for-header |
 | `max_concurrent_partitions` | usize | 4 | Parallel partition restores |
 | `produce_batch_size` | usize | 1000 | Records per produce batch at most |
@@ -545,7 +545,7 @@ restore:
 - **Result**: Applications can read the original offset from headers
 - **Use Case**: Exact offset recovery when applications support header-based seeking
 
-**Headers Added** (values are **binary little-endian**, not strings):
+**Headers Added** (values are **binary little-endian**, not strings; most Kafka UIs show them as blank or unreadable text). Each record carries one of each, in place of the ones in the archive:
 ```
 x-original-offset:    i64 LE, 8 bytes   (e.g. 12345)
 x-original-timestamp: i64 LE, 8 bytes   (epoch ms, e.g. 1705312800000)
@@ -559,6 +559,12 @@ Header offsetHeader = record.headers().lastHeader("x-original-offset");
 long originalOffset = ByteBuffer.wrap(offsetHeader.value())
     .order(ByteOrder.LITTLE_ENDIAN)
     .getLong();
+```
+
+**Python (confluent-kafka):**
+```python
+headers = dict(message.headers())
+original_offset = int.from_bytes(headers["x-original-offset"], "little")
 ```
 
 To restore records *without* any of these headers (header-for-header identical to the source) set `strip_offset_headers: true` — see [Record Fidelity](#record-fidelity).

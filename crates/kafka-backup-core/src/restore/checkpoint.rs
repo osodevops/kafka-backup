@@ -18,7 +18,7 @@
 //! extra records than the backup has left, means another writer touched
 //! the partition, and the restore fails instead of guessing.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use tracing::{debug, info, warn};
 use crate::config::{IsolationLevel, RestoreCheckpointStorage, RestoreOptions};
 use crate::error::KafkaError;
 use crate::kafka::PartitionLeaderRouter;
-use crate::manifest::{BackupRecord, PartitionRestoreProgress, RestoreCheckpoint};
+use crate::manifest::{BackupRecord, PartitionRestoreProgress, RecordHeader, RestoreCheckpoint};
 use crate::storage::StorageBackend;
 use crate::Result;
 
@@ -294,7 +294,26 @@ fn another_writer(progress: &PartitionRestoreProgress, detail: String) -> crate:
 fn same_record(planned: &BackupRecord, written: &BackupRecord) -> bool {
     planned.key == written.key
         && planned.value == written.value
-        && planned.headers == written.headers
+        && (planned.headers == written.headers
+            || comparable_headers(planned) == comparable_headers(written))
+}
+
+/// The record's own headers in order, and the last value of each tracking
+/// header: versions before 0.31.2 wrote those once more after the archived
+/// ones (issue #286), and an interrupted restore may be resumed by a newer
+/// version.
+fn comparable_headers(
+    record: &BackupRecord,
+) -> (Vec<&RecordHeader>, BTreeMap<&str, Option<&[u8]>>) {
+    let (tracking, own): (Vec<_>, Vec<_>) = record
+        .headers
+        .iter()
+        .partition(|h| crate::offset_headers::is_offset_header(&h.key));
+    let tracking = tracking
+        .into_iter()
+        .map(|h| (h.key.as_str(), h.value.as_deref()))
+        .collect();
+    (own, tracking)
 }
 
 /// The unsaved tail of one partition being matched against the target.
@@ -754,5 +773,84 @@ mod tests {
         let mut c = a.clone();
         c.value = None;
         assert!(!same_record(&a, &c));
+    }
+
+    /// Versions before 0.31.2 added the tracking headers after the archived
+    /// ones (issue #286). A restore interrupted on such a version and resumed
+    /// on this one must recognise what it wrote.
+    #[test]
+    fn same_record_accepts_tracking_headers_written_twice() {
+        let header = |key: &str, value: i64| crate::manifest::RecordHeader {
+            key: key.to_string(),
+            value: Some(value.to_le_bytes().to_vec()),
+        };
+        let with = |headers: Vec<crate::manifest::RecordHeader>| BackupRecord {
+            key: Some(b"k".to_vec()),
+            value: Some(b"v".to_vec()),
+            headers,
+            timestamp: 1,
+            offset: 5,
+        };
+        let (o, t, p) = (
+            "x-original-offset",
+            "x-original-timestamp",
+            "x-source-partition",
+        );
+        let planned = with(vec![
+            header("h", 0),
+            header(o, 5),
+            header(t, 1),
+            header(p, 2),
+        ]);
+        // One generation, then two.
+        assert!(same_record(
+            &planned,
+            &with(vec![
+                header("h", 0),
+                header(o, 5),
+                header(t, 1),
+                header(o, 5),
+                header(t, 1),
+                header(p, 2),
+            ])
+        ));
+        assert!(same_record(
+            &planned,
+            &with(vec![
+                header(o, 77),
+                header(t, 76),
+                header(p, 75),
+                header("h", 0),
+                header(o, 5),
+                header(t, 1),
+                header(p, 2),
+            ])
+        ));
+
+        // The tracking headers still tell records apart, and a repeated
+        // header of the record's own is never collapsed.
+        assert!(!same_record(
+            &planned,
+            &with(vec![
+                header("h", 0),
+                header(o, 6),
+                header(t, 1),
+                header(p, 2)
+            ])
+        ));
+        assert!(!same_record(
+            &planned,
+            &with(vec![header("h", 0), header(t, 1), header(p, 2)])
+        ));
+        assert!(!same_record(
+            &planned,
+            &with(vec![
+                header("h", 0),
+                header("h", 0),
+                header(o, 5),
+                header(t, 1),
+                header(p, 2),
+            ])
+        ));
     }
 }
