@@ -304,15 +304,8 @@ pub async fn run_header_preflight(
                 if is_legacy_segment_key(&segment.key) {
                     cov.segments_legacy_format += 1;
                 }
-                match super::helpers::read_segment(storage, segment).await {
-                    Ok(records) => {
-                        cov.segments_scanned += 1;
-                        let records = super::helpers::filter_records_by_time(records, options);
-                        for record in &records {
-                            inspect_record(record, &mut cov);
-                        }
-                        cov.records_scanned += records.len() as u64;
-                    }
+                match inspect_segment(storage, segment, options, &mut cov).await {
+                    Ok(()) => cov.segments_scanned += 1,
                     Err(Error::Storage(StorageError::NotFound(_))) => {
                         cov.segments_missing += 1;
                         push_example(
@@ -651,6 +644,23 @@ fn classify_partition(cov: &PartitionHeaderCoverage) -> PartitionCoverageState {
     } else {
         PartitionCoverageState::Partial
     }
+}
+
+async fn inspect_segment(
+    storage: &dyn StorageBackend,
+    segment: &crate::manifest::SegmentMetadata,
+    options: &RestoreOptions,
+    cov: &mut PartitionHeaderCoverage,
+) -> crate::Result<()> {
+    let mut stream = crate::segment::SegmentStream::open(storage, segment).await?;
+    while let Some(records) = stream.next_chunk()? {
+        let records = super::helpers::filter_records_by_time(records, options);
+        for record in &records {
+            inspect_record(record, cov);
+        }
+        cov.records_scanned += records.len() as u64;
+    }
+    Ok(())
 }
 
 fn inspect_record(record: &BackupRecord, cov: &mut PartitionHeaderCoverage) {

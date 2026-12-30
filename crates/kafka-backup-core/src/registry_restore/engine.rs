@@ -12,10 +12,8 @@ use crate::{
     schema_registry::{client::SchemaRegistryClient, config::SchemaRegistryConfig},
 };
 use crate::{
-    config::RestoreOptions,
-    manifest::BackupManifest,
-    restore::{filter::FilterAction, read_segment},
-    storage::StorageBackend,
+    config::RestoreOptions, manifest::BackupManifest, restore::filter::FilterAction,
+    segment::SegmentStream, storage::StorageBackend,
 };
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -1231,34 +1229,37 @@ impl RegistryRestore {
                     continue;
                 }
                 for segment in &partition.segments {
-                    for mut record in read_segment(self.storage.as_ref(), segment).await? {
-                        if options
-                            .time_window_start
-                            .is_some_and(|t| record.timestamp < t)
-                            || options
-                                .time_window_end
-                                .is_some_and(|t| record.timestamp > t)
-                        {
-                            continue;
-                        }
-                        if let Some(filter) = &options.record_filter {
-                            if filter.applies_to(&topic.name) {
-                                match filter.evaluate(&topic.name, &record) {
-                                    FilterAction::Drop => continue,
-                                    FilterAction::Tombstone => record.value = None,
-                                    FilterAction::Keep => {}
+                    let mut stream = SegmentStream::open(self.storage.as_ref(), segment).await?;
+                    while let Some(records) = stream.next_chunk()? {
+                        for mut record in records {
+                            if options
+                                .time_window_start
+                                .is_some_and(|t| record.timestamp < t)
+                                || options
+                                    .time_window_end
+                                    .is_some_and(|t| record.timestamp > t)
+                            {
+                                continue;
+                            }
+                            if let Some(filter) = &options.record_filter {
+                                if filter.applies_to(&topic.name) {
+                                    match filter.evaluate(&topic.name, &record) {
+                                        FilterAction::Drop => continue,
+                                        FilterAction::Tombstone => record.value = None,
+                                        FilterAction::Keep => {}
+                                    }
                                 }
                             }
+                            transform
+                                .check_record(&topic.name, &record)
+                                .with_context(|| {
+                                    format!(
+                                        "Record preflight: {}/{} offset {}",
+                                        topic.name, partition.partition_id, record.offset
+                                    )
+                                })?;
+                            count += 1;
                         }
-                        transform
-                            .check_record(&topic.name, &record)
-                            .with_context(|| {
-                                format!(
-                                    "Record preflight: {}/{} offset {}",
-                                    topic.name, partition.partition_id, record.offset
-                                )
-                            })?;
-                        count += 1;
                     }
                 }
             }
@@ -1560,6 +1561,7 @@ impl RegistryRestore {
             .open(lock_path)?;
         fs2::FileExt::try_lock_exclusive(&lock)
             .context("Another registry restore is using this checkpoint")?;
+        let _lock = UnlockOnDrop(lock);
         let mut j = self.read_journal().await?.unwrap_or(Journal {
             format_version: 1,
             snapshot_digest: self.snapshot.digest.clone(),
@@ -3242,6 +3244,17 @@ fn canonical_descriptors(
     }
     descriptors.file.sort_by(|a, b| a.name.cmp(&b.name));
     descriptors
+}
+
+/// Releases the checkpoint lock explicitly. Closing the file is not enough: a
+/// child process that was just forked still shares it until it calls exec,
+/// and with it the lock.
+struct UnlockOnDrop(std::fs::File);
+
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
 #[cfg(test)]

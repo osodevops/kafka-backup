@@ -5,8 +5,10 @@
 
 pub mod format;
 pub mod reader;
+pub mod stream;
 pub mod writer;
 
 pub use format::{BinaryRecord, SegmentHeader, MAGIC_BYTES, VERSION};
 pub use reader::SegmentReader;
+pub use stream::SegmentStream;
 pub use writer::{SegmentWriter, SegmentWriterConfig};

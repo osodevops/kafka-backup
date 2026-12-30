@@ -9,43 +9,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::compression::{decompress, detect_from_extension};
 use crate::config::{OffsetStrategy, RestoreOptions};
 use crate::manifest::{BackupRecord, RecordHeader, RestoreCheckpoint, SegmentMetadata};
 use crate::offset_headers;
-use crate::segment::format::{BinaryRecord, MAGIC_BYTES};
-use crate::segment::SegmentReader;
+use crate::segment::format::BinaryRecord;
+use crate::segment::SegmentStream;
 use crate::storage::StorageBackend;
 use crate::{Error, Result};
 
-/// Read a segment from storage, handling both binary and legacy JSON formats.
+/// Read all records of a segment, binary or legacy JSON. The restore itself
+/// reads segments in chunks, see [`SegmentStream`].
 pub async fn read_segment(
     storage: &dyn StorageBackend,
     segment: &SegmentMetadata,
 ) -> Result<Vec<BackupRecord>> {
-    let data = storage.get(&segment.key).await?;
-
-    let mut records = if data.len() >= 4 && data[0..4] == MAGIC_BYTES {
-        // Binary format
-        let mut reader = SegmentReader::open(data)?;
-        let binary_records = reader.read_all()?;
-        binary_records
-            .into_iter()
-            .map(binary_to_backup_record)
-            .collect::<Vec<_>>()
-    } else {
-        // Legacy JSON format — detect compression from the key's extension.
-        // `detect_from_extension` matches on `.zst` / `.lz4` suffixes, so it
-        // must see the full key (a bare `zst` never matched, which made every
-        // compressed legacy segment fail to decompress).
-        let algo = detect_from_extension(&segment.key);
-        let decompressed = decompress(&data, algo)?;
-        serde_json::from_slice::<Vec<BackupRecord>>(&decompressed)?
-    };
-    // In a restore chain an earlier folder already holds
-    // the records of this segment below `restore_from_offset`.
-    if let Some(from) = segment.restore_from_offset {
-        records.retain(|r| r.offset >= from);
+    let mut stream = SegmentStream::open(storage, segment).await?;
+    let mut records = Vec::new();
+    while let Some(chunk) = stream.next_chunk()? {
+        records.extend(chunk);
     }
     Ok(records)
 }
@@ -216,7 +197,7 @@ pub(crate) async fn count_archive_records(
 }
 
 /// Read the records replay would select from one partition's segments, in
-/// offset order, one segment in memory at a time.
+/// offset order, one chunk of a segment in memory at a time.
 pub(crate) async fn for_each_archive_record(
     storage: &dyn StorageBackend,
     topic: &str,
@@ -226,14 +207,17 @@ pub(crate) async fn for_each_archive_record(
 ) -> Result<()> {
     let mut overlap = OverlapGuard::default();
     for segment in segments_in_offset_order(segments.iter().copied()) {
-        let mut records = read_segment(storage, segment).await?;
-        overlap.skip_restored(&mut records);
-        let records = filter_records_by_time(records, options);
-        let records = match &options.record_filter {
-            Some(filter) => super::filter::apply_record_filter(topic, records, filter).0,
-            None => records,
-        };
-        records.iter().for_each(&mut visit);
+        overlap.next_segment();
+        let mut stream = SegmentStream::open(storage, segment).await?;
+        while let Some(mut records) = stream.next_chunk()? {
+            overlap.skip_restored(&mut records);
+            let records = filter_records_by_time(records, options);
+            let records = match &options.record_filter {
+                Some(filter) => super::filter::apply_record_filter(topic, records, filter).0,
+                None => records,
+            };
+            records.iter().for_each(&mut visit);
+        }
     }
     Ok(())
 }
@@ -242,23 +226,28 @@ pub(crate) async fn for_each_archive_record(
 /// partition, so a record is never produced twice when a manifest written
 /// before 0.25 lists overlapping segments (a segment key rewritten on
 /// resume with different boundaries). Segments must be read in
-/// [`segments_in_offset_order`].
+/// [`segments_in_offset_order`], calling [`Self::next_segment`] before each.
 #[derive(Debug, Default)]
 pub(crate) struct OverlapGuard {
+    /// Highest offset of the segments before the current one.
+    restored: Option<i64>,
+    /// Highest offset so far, the current segment included.
     last: Option<i64>,
 }
 
 impl OverlapGuard {
-    /// Drop records at or below the highest offset already taken, then
-    /// remember the new highest. Returns how many were dropped.
+    pub(crate) fn next_segment(&mut self) {
+        self.restored = self.last;
+    }
+
+    /// Drop the records of a segment, or of a chunk of it, that earlier
+    /// segments had. Returns how many were dropped.
     pub(crate) fn skip_restored(&mut self, records: &mut Vec<BackupRecord>) -> u64 {
         let before = records.len();
-        if let Some(last) = self.last {
-            records.retain(|r| r.offset > last);
+        if let Some(restored) = self.restored {
+            records.retain(|r| r.offset > restored);
         }
-        if let Some(max) = records.iter().map(|r| r.offset).max() {
-            self.last = Some(self.last.map_or(max, |last| last.max(max)));
-        }
+        self.last = records.iter().map(|r| r.offset).chain(self.last).max();
         (before - records.len()) as u64
     }
 }
@@ -844,9 +833,14 @@ mod tests {
         let mut produced = Vec::new();
         let mut skipped = 0;
         for segment in ordered {
-            let mut records = at(segment.start_offset..=segment.end_offset);
-            skipped += guard.skip_restored(&mut records);
-            produced.extend(records.into_iter().map(|r| r.offset));
+            guard.next_segment();
+            // In chunks: the records of a segment's earlier chunks do not
+            // count as restored by another segment.
+            for chunk in at(segment.start_offset..=segment.end_offset).chunks(30) {
+                let mut records = chunk.to_vec();
+                skipped += guard.skip_restored(&mut records);
+                produced.extend(records.into_iter().map(|r| r.offset));
+            }
         }
         assert_eq!(produced, (0..=249).collect::<Vec<_>>());
         assert_eq!(skipped, 50 + 50, "b entirely, and 150..=199 of c");
@@ -858,10 +852,13 @@ mod tests {
         let mut first = at(0..=9);
         let mut second = at(12..=20);
         assert_eq!(guard.skip_restored(&mut first), 0);
+        guard.next_segment();
         assert_eq!(guard.skip_restored(&mut second), 0);
         assert_eq!(second.len(), 9);
+        guard.next_segment();
         let mut empty = Vec::new();
         assert_eq!(guard.skip_restored(&mut empty), 0);
+        guard.next_segment();
         let mut replay = at(5..=25);
         assert_eq!(guard.skip_restored(&mut replay), 16);
         assert_eq!(replay.first().map(|r| r.offset), Some(21));

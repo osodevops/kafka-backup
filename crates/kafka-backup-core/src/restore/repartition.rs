@@ -21,6 +21,7 @@ use crate::manifest::{
     TopicRestoreReport,
 };
 use crate::metrics::PerformanceMetrics;
+use crate::segment::SegmentStream;
 use crate::storage::StorageBackend;
 use crate::{Error, Result};
 
@@ -49,12 +50,20 @@ pub(crate) struct SegmentAck {
 }
 
 impl SegmentAck {
-    fn new(key: &str, records: usize, checkpoint: Arc<Mutex<Option<RestoreCheckpoint>>>) -> Self {
+    /// The reader holds one count until it has sent all of the segment, so
+    /// the acknowledged chunks before that do not complete it: it calls
+    /// [`Self::expect`] for every chunk and finally `acknowledge(1)`.
+    fn new(key: &str, checkpoint: Arc<Mutex<Option<RestoreCheckpoint>>>) -> Self {
         Self {
             key: key.to_string(),
-            remaining: AtomicUsize::new(records),
+            remaining: AtomicUsize::new(1),
             checkpoint,
         }
+    }
+
+    /// `count` more records are about to be sent.
+    fn expect(&self, count: usize) {
+        self.remaining.fetch_add(count, Ordering::AcqRel);
     }
 
     /// `count` of the segment's records were acknowledged.
@@ -390,90 +399,87 @@ async fn run_reader(
             continue;
         }
 
-        let mut records = match helpers::read_segment(storage, segment).await {
-            Ok(r) => {
-                storage_cb.record_success();
-                health.mark_healthy("storage");
-                telemetry.segment_processed();
-                r
-            }
-            Err(e) => {
-                storage_cb.record_failure();
-                health.mark_degraded("storage", &format!("Read error: {}", e));
-                return Err(e);
-            }
+        let read_failed = |e: Error| {
+            storage_cb.record_failure();
+            health.mark_degraded("storage", &format!("Read error: {}", e));
+            e
         };
+        let mut stream = SegmentStream::open(storage, segment)
+            .await
+            .map_err(read_failed)?;
+        storage_cb.record_success();
+        health.mark_healthy("storage");
+        overlap.next_segment();
+        let mut overlapping = 0;
+        // The segment is marked complete by the writers, once all its records
+        // are acknowledged.
+        let ack = Arc::new(SegmentAck::new(&segment.key, Arc::clone(checkpoint)));
 
-        let overlapping = overlap.skip_restored(&mut records);
+        // One chunk of the segment in memory at a time (issue #274).
+        while let Some(mut records) = stream.next_chunk().map_err(read_failed)? {
+            overlapping += overlap.skip_restored(&mut records);
+            let filtered = helpers::filter_records_by_time(records, options);
+
+            // Programmatic record filter (Keep / Drop / Tombstone), if set. The
+            // fan-out path records no per-record offset mapping, so only the
+            // counters are tracked here.
+            let filtered = match &options.record_filter {
+                Some(handle) => {
+                    let (kept, outcome) =
+                        super::filter::apply_record_filter(source_topic, filtered, handle);
+                    filter_dropped.fetch_add(outcome.dropped, Ordering::Relaxed);
+                    filter_tombstoned.fetch_add(outcome.tombstoned, Ordering::Relaxed);
+                    kept
+                }
+                None => filtered,
+            };
+
+            // Same order as the 1:1 path: the record transform, the schema-ID
+            // rewrite, then the offset headers. Both run before the partitioner
+            // sees the key, so a key whose schema ID is rewritten is routed by
+            // the bytes a native producer on the target would write. A failure
+            // stops the other readers and the writers too (the task wrapper
+            // sets `cancel`).
+            let mut filtered =
+                super::transform::apply(source_topic, filtered, options.record_transform.as_ref())?;
+            helpers::rewrite_schema_ids(
+                &mut filtered,
+                source_topic,
+                source_partition,
+                options,
+                schema_ids,
+            )?;
+
+            let stripped = helpers::strip_offset_headers(filtered, options);
+            let records_to_send =
+                helpers::inject_offset_headers(stripped, source_partition, options);
+
+            // Route each record through the partitioner.
+            ack.expect(records_to_send.len());
+            for record in records_to_send {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+
+                let target_partition = partitioner.partition(record.key.as_deref());
+                if senders[target_partition as usize]
+                    .send((record, Arc::clone(&ack)))
+                    .await
+                    .is_err()
+                {
+                    // Channel closed — writer died, cancellation will propagate
+                    return Ok(());
+                }
+            }
+        }
         if overlapping > 0 {
             warn!(
                 "{}:{}: skipped {} record(s) in {} already restored from an overlapping segment",
                 source_topic, source_partition, overlapping, segment.key
             );
         }
-
-        let filtered = helpers::filter_records_by_time(records, options);
-
-        // Programmatic record filter (Keep / Drop / Tombstone), if set. The
-        // fan-out path records no per-record offset mapping, so only the
-        // counters are tracked here.
-        let filtered = match &options.record_filter {
-            Some(handle) => {
-                let (kept, outcome) =
-                    super::filter::apply_record_filter(source_topic, filtered, handle);
-                filter_dropped.fetch_add(outcome.dropped, Ordering::Relaxed);
-                filter_tombstoned.fetch_add(outcome.tombstoned, Ordering::Relaxed);
-                kept
-            }
-            None => filtered,
-        };
-
-        // Same order as the 1:1 path: the record transform, the schema-ID
-        // rewrite, then the offset headers. Both run before the partitioner
-        // sees the key, so a key whose schema ID is rewritten is routed by
-        // the bytes a native producer on the target would write. A failure
-        // stops the other readers and the writers too (the task wrapper
-        // sets `cancel`).
-        let mut filtered =
-            super::transform::apply(source_topic, filtered, options.record_transform.as_ref())?;
-        helpers::rewrite_schema_ids(
-            &mut filtered,
-            source_topic,
-            source_partition,
-            options,
-            schema_ids,
-        )?;
-
-        if filtered.is_empty() {
-            helpers::mark_segment_completed(checkpoint, &segment.key).await;
-            continue;
-        }
-
-        let stripped = helpers::strip_offset_headers(filtered, options);
-        let records_to_send = helpers::inject_offset_headers(stripped, source_partition, options);
-
-        // Route each record through the partitioner. The segment is marked
-        // complete by the writers, once all its records are acknowledged.
-        let ack = Arc::new(SegmentAck::new(
-            &segment.key,
-            records_to_send.len(),
-            Arc::clone(checkpoint),
-        ));
-        for record in records_to_send {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-
-            let target_partition = partitioner.partition(record.key.as_deref());
-            if senders[target_partition as usize]
-                .send((record, Arc::clone(&ack)))
-                .await
-                .is_err()
-            {
-                // Channel closed — writer died, cancellation will propagate
-                return Ok(());
-            }
-        }
+        telemetry.segment_processed();
+        ack.acknowledge(1).await;
     }
 
     debug!("Reader for {}:{} finished", source_topic, source_partition);
@@ -685,8 +691,13 @@ mod tests {
             keys.sort();
             keys
         };
-        let a = Arc::new(SegmentAck::new("seg-a", 3, Arc::clone(&checkpoint)));
-        let b = Arc::new(SegmentAck::new("seg-b", 2, Arc::clone(&checkpoint)));
+        let sent = |key, records| {
+            let ack = Arc::new(SegmentAck::new(key, Arc::clone(&checkpoint)));
+            ack.expect(records);
+            ack
+        };
+        let a = sent("seg-a", 3);
+        let b = sent("seg-b", 2);
 
         // Writer 1 acknowledges two records of a and one of b.
         acknowledge_segments(&[a.clone(), a.clone(), b.clone()]).await;
@@ -694,6 +705,17 @@ mod tests {
 
         // Writer 2 acknowledges the rest of b, then the rest of a.
         acknowledge_segments(std::slice::from_ref(&b)).await;
+        // Everything sent of b is acknowledged, but the reader may still have
+        // more of it to send.
+        assert!(completed(&*checkpoint.lock().await).is_empty());
+        b.expect(1);
+        b.acknowledge(1).await; // the reader is done
+        assert!(completed(&*checkpoint.lock().await).is_empty());
+        acknowledge_segments(std::slice::from_ref(&b)).await;
+        assert_eq!(completed(&*checkpoint.lock().await), vec!["seg-b"]);
+
+        // The reader finishes before the writers.
+        a.acknowledge(1).await;
         assert_eq!(completed(&*checkpoint.lock().await), vec!["seg-b"]);
         acknowledge_segments(std::slice::from_ref(&a)).await;
         assert_eq!(completed(&*checkpoint.lock().await), vec!["seg-a", "seg-b"]);

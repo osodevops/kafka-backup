@@ -1181,6 +1181,23 @@ WARN No topics matched for restore
 3. Add rate limiting
 4. Check target cluster capacity
 
+### Memory use
+
+Since 0.32.0 the memory of a restore does not depend on the number of records.
+For each partition restored at the same time (`max_concurrent_partitions`) it
+holds:
+
+- one compressed segment object, and about 16 MB of decoded records. A
+  segment compressed with lz4 is also held uncompressed (up to
+  `segment_max_bytes` of the backup, 128 MB by default); zstd, the default, is
+  decompressed as it is read;
+- the offset mapping: 24 bytes per run of consecutive offsets. A topic without
+  gaps in its offsets needs a handful of runs. A compacted topic, or one
+  written by small transactions, needs one run per gap, at worst one per
+  record.
+
+To use less, lower `max_concurrent_partitions`.
+
 ### Enable Debug Logging
 
 ```bash

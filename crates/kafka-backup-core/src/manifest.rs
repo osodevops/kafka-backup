@@ -722,7 +722,7 @@ impl SegmentMetadata {
 }
 
 /// Individual backup record (stored in segments)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupRecord {
     /// Record key (optional)
     #[serde(default)]
@@ -1147,10 +1147,10 @@ pub struct OffsetMapping {
     /// Mapping entries: topic/partition -> offset info
     pub entries: std::collections::HashMap<String, OffsetMappingEntry>,
 
-    /// Detailed per-record offset mappings (for exact offset lookup)
-    /// Key: "topic/partition", Value: Vec of (source_offset, target_offset, timestamp)
+    /// Exact target offset of every restored record, stored as runs.
+    /// Key: "topic/partition"
     #[serde(default)]
-    pub detailed_mappings: std::collections::HashMap<String, Vec<OffsetPair>>,
+    pub detailed_mappings: std::collections::HashMap<String, OffsetRuns>,
 
     /// Consumer group offsets from source cluster (if backed up)
     #[serde(default)]
@@ -1199,6 +1199,177 @@ impl TargetOffsetLookup {
     /// `true` when the offset came from the per-record mapping.
     pub fn is_exact(&self) -> bool {
         self.precision == OffsetLookupPrecision::Exact
+    }
+}
+
+/// Consecutive restored records that all moved by the same distance:
+/// `source_start + i` was restored to `target_start + i` for `i < len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffsetRun {
+    /// Source offset of the first record
+    #[serde(alias = "source_offset")]
+    pub source_start: i64,
+    /// Target offset of the first record
+    #[serde(alias = "target_offset")]
+    pub target_start: i64,
+    /// Number of records
+    #[serde(default = "one_record")]
+    pub len: i64,
+}
+
+/// Reports written before 0.32 have one entry per record, without a length.
+fn one_record() -> i64 {
+    1
+}
+
+impl OffsetRun {
+    /// One past the last source offset.
+    pub fn source_end(&self) -> i64 {
+        self.source_start + self.len
+    }
+
+    /// One past the last target offset.
+    pub fn target_end(&self) -> i64 {
+        self.target_start + self.len
+    }
+
+    /// Whether `next` carries on where this run ends.
+    fn continues_with(&self, next: &OffsetRun) -> bool {
+        next.source_start == self.source_end() && next.target_start == self.target_end()
+    }
+}
+
+/// The offset mapping of one partition as [`OffsetRun`]s, sorted by source
+/// offset and not overlapping.
+///
+/// A partition restored without gaps is one run, however many records it has.
+/// A new run starts where the source offsets have a hole (compaction,
+/// transaction markers, filtered records) or the target offsets do. In the
+/// worst case every record is its own run, which takes the 24 bytes that
+/// every record took before 0.32 (issues #197 and #274).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct OffsetRuns {
+    runs: Vec<OffsetRun>,
+}
+
+impl OffsetRuns {
+    /// The runs, sorted by source offset.
+    pub fn runs(&self) -> &[OffsetRun] {
+        &self.runs
+    }
+
+    /// Whether no record is mapped.
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Number of mapped records.
+    pub fn record_count(&self) -> u64 {
+        self.runs.iter().map(|r| r.len as u64).sum()
+    }
+
+    /// Add the mapping of consecutive records. Constant time in source offset
+    /// order, which is how a restore adds them. A source offset that is
+    /// already mapped keeps its target offset: when a record was restored
+    /// twice, a consumer resumes at the earlier copy and skips nothing.
+    pub fn push(&mut self, run: OffsetRun) {
+        if run.len <= 0 {
+            return;
+        }
+        match self.runs.last_mut() {
+            Some(last) if last.continues_with(&run) => last.len += run.len,
+            Some(last) if run.source_start < last.source_end() => self.insert(run),
+            _ => self.runs.push(run),
+        }
+    }
+
+    /// Add a run that starts before the end of the last one: the parts of it
+    /// that are not mapped yet.
+    fn insert(&mut self, run: OffsetRun) {
+        let first = self
+            .runs
+            .partition_point(|r| r.source_end() <= run.source_start);
+        let mut added = Vec::new();
+        let mut start = run.source_start;
+        let mut add = |from: i64, to: i64| {
+            if from < to {
+                added.push(OffsetRun {
+                    source_start: from,
+                    target_start: run.target_start + (from - run.source_start),
+                    len: to - from,
+                });
+            }
+        };
+        for taken in &self.runs[first..] {
+            if taken.source_start >= run.source_end() {
+                break;
+            }
+            add(start, taken.source_start);
+            start = taken.source_end();
+        }
+        add(start, run.source_end());
+
+        // Put them in place, joining runs that now continue each other. The
+        // run before `first` can be continued too.
+        let first = first.saturating_sub(1);
+        let mut tail = self.runs.split_off(first);
+        tail.extend(added);
+        tail.sort_by_key(|r| r.source_start);
+        for run in tail {
+            match self.runs.last_mut() {
+                Some(last) if last.continues_with(&run) => last.len += run.len,
+                _ => self.runs.push(run),
+            }
+        }
+    }
+
+    /// Target offset of the first restored record at or after `source_offset`,
+    /// or one past the last restored record when there is none. `None` when
+    /// nothing is mapped.
+    pub fn resolve(&self, source_offset: i64) -> Option<i64> {
+        let next = self
+            .runs
+            .partition_point(|r| r.source_end() <= source_offset);
+        match self.runs.get(next) {
+            Some(run) => Some(run.target_start + (source_offset - run.source_start).max(0)),
+            None => self.runs.last().map(OffsetRun::target_end),
+        }
+    }
+}
+
+impl FromIterator<OffsetRun> for OffsetRuns {
+    fn from_iter<I: IntoIterator<Item = OffsetRun>>(runs: I) -> Self {
+        let mut this = Self::default();
+        runs.into_iter().for_each(|run| this.push(run));
+        this
+    }
+}
+
+/// Reads entries one by one, so that the per-record list of a report written
+/// before 0.32 is folded into runs without being held in memory.
+impl<'de> Deserialize<'de> for OffsetRuns {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = OffsetRuns;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of offset runs")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<OffsetRuns, A::Error> {
+                let mut runs = OffsetRuns::default();
+                while let Some(run) = entries.next_element()? {
+                    runs.push(run);
+                }
+                Ok(runs)
+            }
+        }
+        deserializer.deserialize_seq(Entries)
     }
 }
 
@@ -1323,11 +1494,8 @@ impl OffsetMapping {
     /// during restore so concurrent partitions do not serialize on the
     /// mapping mutex per record (issue #197).
     ///
-    /// The per-partition list stays sorted by `source_offset` — the invariant
-    /// [`Self::lookup_target_offset`]'s binary search relies on — regardless
-    /// of the order pairs arrive in. Only the tail that overlaps the new batch
-    /// is re-sorted, so appending in offset order (the common case) moves
-    /// nothing.
+    /// The pairs are folded into the partition's [`OffsetRuns`]; appending in
+    /// source offset order, the common case, takes constant time per record.
     pub fn add_detailed_batch(&mut self, topic: &str, partition: i32, pairs: Vec<OffsetPair>) {
         if pairs.is_empty() {
             return;
@@ -1371,22 +1539,13 @@ impl OffsetMapping {
             );
         }
 
-        let entry = self.detailed_mappings.entry(key).or_default();
-        // Entries are only added through this method, so `entry` is sorted and
-        // `partition_point` is valid: `start` is where the batch's smallest
-        // offset belongs. When a record filter maps a segment's dropped
-        // records after that segment's survivors, the overlapping tail is
-        // bounded by one segment — never the partition's full history.
-        let start = entry.partition_point(|p| p.source_offset < min_pair.source_offset);
-        let old_len = entry.len();
-        entry.reserve(pairs.len());
-        entry.extend(pairs);
-        let appended_in_order = start == old_len
-            && entry[old_len..]
-                .windows(2)
-                .all(|w| w[0].source_offset <= w[1].source_offset);
-        if !appended_in_order {
-            entry[start..].sort_by_key(|p| p.source_offset);
+        let runs = self.detailed_mappings.entry(key).or_default();
+        for pair in pairs {
+            runs.push(OffsetRun {
+                source_start: pair.source_offset,
+                target_start: pair.target_offset,
+                len: 1,
+            });
         }
     }
 
@@ -1451,14 +1610,11 @@ impl OffsetMapping {
     ) -> Option<TargetOffsetLookup> {
         let key = format!("{}/{}", topic, partition);
 
-        // Per-record mapping. Kept sorted by source offset (stable for equal
-        // source offsets) by `add_detailed_batch`, so this is a binary search.
-        if let Some(detailed) = self.detailed_mappings.get(&key).filter(|d| !d.is_empty()) {
-            let idx = detailed.partition_point(|p| p.source_offset < source_offset);
-            let target_offset = match detailed.get(idx) {
-                Some(next) => next.target_offset,
-                None => detailed[detailed.len() - 1].target_offset + 1,
-            };
+        if let Some(target_offset) = self
+            .detailed_mappings
+            .get(&key)
+            .and_then(|runs| runs.resolve(source_offset))
+        {
             return Some(TargetOffsetLookup {
                 target_offset,
                 precision: OffsetLookupPrecision::Exact,
@@ -1524,35 +1680,6 @@ impl OffsetMapping {
     ) -> Option<i64> {
         self.resolve_target_offset(topic, partition, source_offset)
             .map(|found| found.target_offset)
-    }
-
-    /// Find the nearest offset by timestamp
-    pub fn get_nearest_offset_by_timestamp(
-        &self,
-        topic: &str,
-        partition: i32,
-        timestamp: i64,
-    ) -> Option<(i64, i64)> {
-        let key = format!("{}/{}", topic, partition);
-
-        if let Some(detailed) = self.detailed_mappings.get(&key) {
-            // Find the first offset with timestamp >= requested timestamp
-            let nearest = detailed
-                .iter()
-                .filter(|p| p.timestamp >= timestamp)
-                .min_by_key(|p| p.timestamp);
-
-            if let Some(pair) = nearest {
-                return Some((pair.source_offset, pair.target_offset));
-            }
-
-            // If no exact match, return the last offset
-            if let Some(last) = detailed.last() {
-                return Some((last.source_offset, last.target_offset));
-            }
-        }
-
-        None
     }
 
     /// Add consumer group offset from source cluster
@@ -1639,9 +1766,12 @@ impl OffsetMapping {
         entries
     }
 
-    /// Get total number of detailed offset pairs
+    /// Number of records with an exact target offset
     pub fn detailed_mapping_count(&self) -> usize {
-        self.detailed_mappings.values().map(|v| v.len()).sum()
+        self.detailed_mappings
+            .values()
+            .map(|runs| runs.record_count() as usize)
+            .sum()
     }
 
     /// Check if detailed mappings are available
@@ -1870,27 +2000,6 @@ mod tests {
     }
 
     #[test]
-    fn test_offset_mapping_by_timestamp() {
-        let mut mapping = OffsetMapping::new();
-
-        mapping.add_detailed("orders", 0, 0, 5000, 1700000000000);
-        mapping.add_detailed("orders", 0, 1, 5001, 1700000001000);
-        mapping.add_detailed("orders", 0, 2, 5002, 1700000002000);
-
-        // Find by exact timestamp
-        let result = mapping.get_nearest_offset_by_timestamp("orders", 0, 1700000001000);
-        assert_eq!(result, Some((1, 5001)));
-
-        // Find by timestamp between records (should get next higher)
-        let result = mapping.get_nearest_offset_by_timestamp("orders", 0, 1700000000500);
-        assert_eq!(result, Some((1, 5001)));
-
-        // Find by timestamp before first record
-        let result = mapping.get_nearest_offset_by_timestamp("orders", 0, 1699999999000);
-        assert_eq!(result, Some((0, 5000)));
-    }
-
-    #[test]
     fn test_consumer_group_offsets() {
         let mut group = ConsumerGroupOffsets::new("test-group");
 
@@ -2005,8 +2114,8 @@ mod tests {
         );
         let key = "orders/0";
         assert_eq!(
-            per_record.detailed_mappings[key].len(),
-            batched.detailed_mappings[key].len()
+            per_record.detailed_mappings[key],
+            batched.detailed_mappings[key]
         );
         let pe = &per_record.entries[key];
         let be = &batched.entries[key];
@@ -2041,11 +2150,13 @@ mod tests {
         // Single out-of-order insert through the per-record API.
         mapping.add_detailed("orders", 0, 8, 105, 1_700_000_000_008);
 
-        let offsets: Vec<i64> = mapping.detailed_mappings["orders/0"]
+        assert_eq!(mapping.detailed_mapping_count(), 9);
+        let starts: Vec<i64> = mapping.detailed_mappings["orders/0"]
+            .runs()
             .iter()
-            .map(|p| p.source_offset)
+            .map(|r| r.source_start)
             .collect();
-        assert_eq!(offsets, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(starts.is_sorted(), "{starts:?}");
 
         // Exact lookups resolve via the binary-search path.
         assert_eq!(mapping.lookup_target_offset("orders", 0, 1), Some(101));
@@ -2105,15 +2216,126 @@ mod tests {
         );
     }
 
+    fn run(source_start: i64, target_start: i64, len: i64) -> OffsetRun {
+        OffsetRun {
+            source_start,
+            target_start,
+            len,
+        }
+    }
+
+    /// Issue #274: memory follows the number of gaps, not of records.
     #[test]
-    fn add_detailed_batch_in_order_append_preserves_input_order() {
+    fn a_restore_without_gaps_is_one_run() {
         let mut mapping = OffsetMapping::new();
-        mapping.add_detailed_batch("orders", 0, pairs(&[(10, 500), (11, 501)]));
-        mapping.add_detailed_batch("orders", 0, pairs(&[(12, 502), (13, 503)]));
-        let detailed = &mapping.detailed_mappings["orders/0"];
-        let offsets: Vec<i64> = detailed.iter().map(|p| p.source_offset).collect();
-        assert_eq!(offsets, vec![10, 11, 12, 13]);
-        assert_eq!(detailed[3].target_offset, 503);
+        for batch in 0..1_000 {
+            let list: Vec<_> = (batch * 100..(batch + 1) * 100)
+                .map(|i| (i, 5_000 + i))
+                .collect();
+            mapping.add_detailed_batch("orders", 0, pairs(&list));
+        }
+        let runs = &mapping.detailed_mappings["orders/0"];
+        assert_eq!(runs.runs(), [run(0, 5_000, 100_000)]);
+        assert_eq!(mapping.detailed_mapping_count(), 100_000);
+        assert_eq!(
+            std::mem::size_of::<OffsetRun>(),
+            24,
+            "never more than a pair"
+        );
+    }
+
+    #[test]
+    fn runs_added_out_of_order_fill_gaps_and_join() {
+        let mut runs = OffsetRuns::default();
+        runs.push(run(10, 110, 5));
+        runs.push(run(20, 120, 5));
+        runs.push(run(15, 115, 5));
+        assert_eq!(runs.runs(), [run(10, 110, 15)]);
+        // Before everything, touching but at another distance.
+        runs.push(run(8, 50, 2));
+        assert_eq!(runs.runs(), [run(8, 50, 2), run(10, 110, 15)]);
+        // Covers all of it on both sides: only the uncovered ends are new.
+        runs.push(run(0, 1_000, 40));
+        assert_eq!(
+            runs.runs(),
+            [
+                run(0, 1_000, 8),
+                run(8, 50, 2),
+                run(10, 110, 15),
+                run(25, 1_025, 15)
+            ]
+        );
+        runs.push(run(3, 0, 0));
+        assert_eq!(runs.record_count(), 40);
+    }
+
+    /// Compare with a plain list of records, for random gaps on both sides
+    /// and records restored twice.
+    #[test]
+    fn runs_resolve_like_the_list_of_records() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for round in 0..200 {
+            let mut runs = OffsetRuns::default();
+            let mut list = std::collections::BTreeMap::new();
+            let (mut source, mut target) = (random(5) as i64, random(50) as i64);
+            for _ in 0..60 {
+                if random(4) == 0 {
+                    source += random(6) as i64;
+                }
+                if random(8) == 0 {
+                    target += random(9) as i64;
+                }
+                // Every other round goes back now and then.
+                if round % 2 == 1 && random(10) == 0 {
+                    source = (source - random(12) as i64).max(0);
+                }
+                let len = 1 + random(4) as i64;
+                runs.push(run(source, target, len));
+                for i in 0..len {
+                    list.entry(source + i).or_insert(target + i);
+                }
+                source += len;
+                target += len;
+            }
+            assert_eq!(runs.record_count(), list.len() as u64);
+            assert!(runs
+                .runs()
+                .windows(2)
+                .all(|w| w[0].source_end() <= w[1].source_start && !w[0].continues_with(&w[1])));
+            let end = list.values().next_back().unwrap() + 1;
+            for offset in -2..source + 5 {
+                let expected = list.range(offset..).next().map_or(end, |(_, t)| *t);
+                assert_eq!(runs.resolve(offset), Some(expected), "offset {offset}");
+            }
+            let json = serde_json::to_string(&runs).unwrap();
+            assert_eq!(serde_json::from_str::<OffsetRuns>(&json).unwrap(), runs);
+        }
+        assert_eq!(OffsetRuns::default().resolve(3), None);
+    }
+
+    /// `offset_report` files written before 0.32 can still be used.
+    #[test]
+    fn a_report_with_one_entry_per_record_is_folded_into_runs() {
+        let mapping: OffsetMapping = serde_json::from_str(
+            r#"{"entries": {}, "detailed_mappings": {"orders/0": [
+                {"source_offset": 5, "target_offset": 100, "timestamp": 1},
+                {"source_offset": 6, "target_offset": 101, "timestamp": 2},
+                {"source_offset": 9, "target_offset": 102, "timestamp": 3}
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mapping.detailed_mappings["orders/0"].runs(),
+            [run(5, 100, 2), run(9, 102, 1)]
+        );
+        assert_eq!(mapping.lookup_target_offset("orders", 0, 7), Some(102));
+        assert_eq!(mapping.lookup_target_offset("orders", 0, 10), Some(103));
     }
 
     #[test]

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0] - 2026-12-30
+
+### Fixed
+- **The memory of a restore grew with the number of records until it ran out** ([#274](https://github.com/osodevops/kafka-backup/issues/274), [#197](https://github.com/osodevops/kafka-backup/issues/197)). Two causes:
+  - The offset mapping kept one entry per restored record. It now keeps runs of consecutive offsets, so a partition without gaps in its offsets needs a handful of entries however many records it has. Lookups are as exact as before, for every kind of gap.
+  - Every segment was downloaded, decompressed and decoded as a whole. Restores, `validate-restore`, the header preflight and the registry preflight now decode a segment in chunks of about 16 MB, and zstd segments are decompressed as they are read. A restore that stops inside a segment resumes inside it, as before.
+- A segment whose data ends before the number of records in its header is now an error. It was read as a shorter segment.
+- A registry restore that was started right after another one had finished in the same process could fail with `Another registry restore is using this checkpoint`.
+
+### Changed
+- `offset_report` files hold runs (`source_start`, `target_start`, `len`) in `detailed_mappings` instead of one entry per record; the report of a 12 million record restore went from 914 MB to under 1 kB. Reports of earlier versions can still be read. Earlier versions cannot read the new ones. See the [three-phase restore guide](docs/Three_Phase_Restore_Guide.md).
+- A failing `record_transform` or a record too large for the target topic stops a partition before anything of its chunk is produced, no longer before anything of its segment.
+- **Breaking** (`kafka-backup-core`): `OffsetMapping::detailed_mappings` is a map of `OffsetRuns` (new, with `OffsetRun`) instead of `Vec<OffsetPair>`; `add_detailed`, `add_detailed_batch`, `detailed_mapping_count` and the lookups are unchanged. `OffsetMapping::get_nearest_offset_by_timestamp`, which nothing used, is removed.
+
+### Added
+- `kafka-backup-core`: `segment::SegmentStream` reads the records of a segment in chunks, and `SegmentReader::open_streaming` decompresses a zstd segment as it is read.
+
 ## [0.31.4] - 2026-12-30
 
 ### Added
