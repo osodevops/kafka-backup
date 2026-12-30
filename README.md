@@ -263,6 +263,10 @@ kafka-backup status --config backup.yaml --watch          # live monitoring
 kafka-backup validate --path s3://bucket --backup-id backup-001 --deep
 kafka-backup validate --config backup.yaml --deep
 
+# Print the messages in a backup, or in segment files (no Kafka needed)
+kafka-backup read --path s3://bucket --backup-id backup-001 --topic orders --limit 10
+kafka-backup read segment-00000000000000000000.bin.zst --format json
+
 # Restore validation (dry-run)
 kafka-backup validate-restore --config restore.yaml
 

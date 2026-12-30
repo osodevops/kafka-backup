@@ -261,6 +261,10 @@ kafka-backup list --path s3://bucket/prefix
 kafka-backup describe --path s3://bucket --backup-id backup-001 --format json
 kafka-backup describe --config backup.yaml --format json   # storage + backup_id from the config
 
+# Read the messages in a backup, or in segment files (no Kafka connection)
+kafka-backup read --config backup.yaml --topic orders --key customer-42 --format json
+kafka-backup read segment-00000000000000000000.bin.zst
+
 # Validate backup integrity
 kafka-backup validate --path s3://bucket --backup-id backup-001 --deep
 kafka-backup validate --config backup.yaml --deep

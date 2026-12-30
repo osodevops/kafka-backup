@@ -280,6 +280,34 @@ enum Commands {
         format: String,
     },
 
+    /// Print the messages in a backup, or in segment files
+    #[command(
+        after_help = "Examples:\n  kafka-backup read --config backup.yaml --topic orders --limit 10\n  kafka-backup read --path s3://bucket --backup-id my-backup --topic orders --key customer-42\n  kafka-backup read --path /backups --backup-id my-backup --topic orders --from 2026-12-01T00:00:00Z --format json | jq .value\n  kafka-backup read segment-00000000000000000000.bin.zst --value-contains error"
+    )]
+    Read {
+        /// Segment files (.bin, .bin.zst, .bin.lz4) to read instead of a backup
+        #[arg(conflicts_with_all = ["config", "path", "backup_id", "topic", "partition"])]
+        files: Vec<String>,
+
+        /// Path to the backup configuration file (storage + backup_id come from it)
+        #[arg(short, long, conflicts_with = "path")]
+        config: Option<String>,
+
+        #[arg(short, long, help = STORAGE_PATH_HELP)]
+        path: Option<String>,
+
+        /// Backup ID to read
+        #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
+        backup_id: Option<String>,
+
+        #[command(flatten)]
+        selection: commands::read::Selection,
+
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t = commands::read::Format::Text)]
+        format: commands::read::Format,
+    },
+
     /// Validate a restore configuration without writing any data (dry-run)
     ValidateRestore {
         /// Path to the restore configuration file
@@ -811,6 +839,29 @@ async fn main() -> Result<()> {
                 path.as_deref(),
                 backup_id.as_deref(),
                 &format,
+            )
+            .await?;
+        }
+        Commands::Read {
+            files,
+            config,
+            path,
+            backup_id,
+            selection,
+            format,
+        } => {
+            let backup_id = if files.is_empty() {
+                backup_id_for_target("read", config.as_deref(), path.as_deref(), backup_id)
+            } else {
+                None
+            };
+            commands::read::run(
+                &files,
+                config.as_deref(),
+                path.as_deref(),
+                backup_id.as_deref(),
+                &selection,
+                format,
             )
             .await?;
         }

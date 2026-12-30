@@ -685,6 +685,7 @@ prints them as blank or as unreadable characters. Offset 5 is the 8 bytes
 `05 00 00 00 00 00 00 00`. To read one, decode it as a little-endian integer,
 for example `int.from_bytes(value, "little")` in Python; see the
 [restore guide](restore_guide.md#strategy-header-based) for Java.
+[`kafka-backup read`](#read-command) prints them as numbers.
 
 They are Phase 1 of the [three-phase restore](Three_Phase_Restore_Guide.md)
 and make `consumer_group_strategy: header-based` recovery possible. The
@@ -1691,6 +1692,45 @@ kafka-backup describe --path /path/to/storage --backup-id BACKUP_ID [OPTIONS]
 | `--path` | Path to storage location (requires a [backup ID](#backup-id)) |
 | `--backup-id` | Backup identifier; with `--config` it replaces the one in the file |
 | `--format` | Output format |
+
+### Read Command
+
+Print the messages in a backup. No Kafka cluster is needed.
+
+```bash
+kafka-backup read --config backup.yaml --topic orders [OPTIONS]
+kafka-backup read --path /path/to/storage --backup-id BACKUP_ID --topic orders [OPTIONS]
+kafka-backup read segment-00000000000000000000.bin.zst [MORE FILES] [OPTIONS]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `FILES` | Segment files (`.bin`, `.bin.zst`, `.bin.lz4`) to read instead of a backup |
+| `--config`, `--path`, `--backup-id` | The backup, as for `describe` |
+| `--topic`, `--partition` | Only this topic or partition |
+| `--offset` | Only this source offset; can be repeated |
+| `--from-offset`, `--to-offset` | A range of source offsets, both ends included |
+| `--from`, `--to` | A range of message timestamps, both ends included (RFC 3339 or epoch ms) |
+| `--key` | Only messages with exactly this key |
+| `--key-contains`, `--value-contains` | Only messages whose key or value contains this text |
+| `--limit`, `-n` | Stop after this many messages |
+| `--format` | `text` (default) or `json` (one object per line) |
+
+A message must meet all conditions. Partitions are printed one after the
+other, each in offset order. Offsets, times, topics and partitions narrow down
+which segments are read; keys and values are compared message by message.
+
+```bash
+kafka-backup read --config backup.yaml --topic orders --key customer-42
+kafka-backup read --config backup.yaml --topic orders --from 2026-12-01T00:00:00Z \
+  --format json | jq -r 'select(.value != null) | .value'
+```
+
+In `json`, a key or value that is not UTF-8 (Avro, Protobuf) is in `key_hex` or
+`value_hex` instead of `key` or `value`, and `null` is a null key or a
+tombstone. In `text` it is printed as `0x...` and control characters are
+escaped. The binary headers kafka-backup adds (`x-original-offset`,
+`x-original-timestamp`, `x-source-partition`) are printed as numbers in both.
 
 ### Validate Command
 
