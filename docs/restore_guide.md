@@ -1224,8 +1224,36 @@ means aggregate numeric totals contain only known counts and cannot be used as
 a complete shortfall measurement. A topic fails if any partition exceeds
 `fail_threshold` or errors, even when opposite deltas cancel in its total.
 
-A backup and a later live scan need not contain the same records. Compaction
-can remove superseded records without changing the offset bounds; retention,
+#### Compacted topics
+
+Kafka goes on compacting a topic with `cleanup.policy=compact` (or
+`compact,delete`) after a backup or a restore, so the cluster can hold far
+fewer records than the archive without a record being lost. When such a topic
+has fewer records than expected, the check compares it by key, because the
+latest value of every key is what compaction guarantees:
+
+- The partition **passes** when the cluster has the latest archived value of
+  every key, or a value or deletion written after it. `expected`, `observed`
+  and `delta` still show the real counts.
+- It **fails** when more than `fail_threshold` keys are missing or have an
+  outdated value.
+
+The partition row then has a `compaction` object: `cleanup_policy`,
+`keys_compared`, `keys_missing`, `keys_outdated`, `keys_updated_after_backup`
+and `records_without_key` (Kafka drops records without a key from a compacted
+topic). A superseded record that is missing cannot be told from a compacted
+one, so it is not reported as lost.
+
+The comparison reads the partition and its segments once more and holds about
+50 to 100 bytes per distinct key in memory, one partition at a time. It needs
+`DescribeConfigs` on the topic; without it the check fails as before and
+`compaction.error` says why. Two cases can fail without a loss: a key that was
+deleted after the backup and whose tombstone Kafka has already removed, and
+keys that retention removed from a `compact,delete` topic.
+
+#### Other differences
+
+A backup and a later live scan need not contain the same records. Retention,
 aborted transactions, older read-uncommitted archives and the last stable
 offset can also affect comparisons. An offset-range check can pass while
 record counts differ. There is no atomic snapshot across topics: each target

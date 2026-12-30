@@ -1298,6 +1298,12 @@ pub(crate) trait PartitionFetcher: Send + Sync {
         partition: i32,
         isolation: IsolationLevel,
     ) -> Result<(i64, i64)>;
+
+    /// The topic's configuration as the broker applies it, defaults
+    /// included. Sources that have none report an empty one.
+    async fn topic_config(&self, _topic: &str) -> Result<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
 }
 
 #[async_trait::async_trait]
@@ -1321,6 +1327,19 @@ impl PartitionFetcher for PartitionLeaderRouter {
         isolation: IsolationLevel,
     ) -> Result<(i64, i64)> {
         self.get_offsets(topic, partition, isolation).await
+    }
+
+    async fn topic_config(&self, topic: &str) -> Result<HashMap<String, String>> {
+        let resource = (super::ConfigResourceType::Topic, topic.to_string());
+        let mut configs = self
+            .describe_configs(std::slice::from_ref(&resource))
+            .await?;
+        Ok(configs
+            .remove(&resource)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| Some((entry.name, entry.value?)))
+            .collect())
     }
 }
 

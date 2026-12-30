@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.3] - 2026-12-30
+
+### Fixed
+- **`MessageCountCheck` failed for compacted topics that had lost nothing** ([#288](https://github.com/osodevops/kafka-backup/issues/288)). Kafka goes on removing superseded records after a backup or a restore, so the cluster holds fewer records than the archive. When a topic with `cleanup.policy=compact` is short, the check now compares the latest archived value of every key: it passes if the cluster has all of them (or newer ones), and fails if keys are missing or hold an outdated value, for example because a restore lost its last records. The counts are reported unchanged, with the result of the comparison in a new `compaction` object per partition, in the CLI output and in the PDF evidence. See [Compacted topics](docs/restore_guide.md#compacted-topics).
+
 ## [0.31.2] - 2026-12-30
 
 ### Fixed

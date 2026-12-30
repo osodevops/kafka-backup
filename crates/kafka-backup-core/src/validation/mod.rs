@@ -4,6 +4,7 @@
 //! data matches the original backup. Each check implements [`ValidationCheck`]
 //! and the [`ValidationRunner`] orchestrates execution of all enabled checks.
 
+mod compaction;
 pub mod config;
 pub mod consumer_group;
 pub mod context;

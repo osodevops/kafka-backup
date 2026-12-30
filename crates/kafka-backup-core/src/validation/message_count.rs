@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::time::Instant;
 use tracing::debug;
 
+use super::compaction::{LatestValues, TopicPolicy};
 use super::config::MessageCountConfig;
 use super::context::ValidationContext;
 use super::{CheckOutcome, ValidationCheck, ValidationResult};
@@ -13,6 +14,10 @@ use crate::kafka::PartitionFetcher;
 use crate::Result;
 
 /// Compares message counts between the backup manifest and the restored cluster.
+///
+/// A compacted topic can hold fewer records than its archive without having
+/// lost any: Kafka goes on removing superseded ones. When such a topic is
+/// short, the latest archived value of every key is compared instead.
 pub struct MessageCountCheck {
     config: MessageCountConfig,
 }
@@ -59,6 +64,7 @@ impl MessageCountCheck {
         let mut topic_counts = Vec::new();
         let mut offset_summary = String::new();
         let mut counts_complete = true;
+        let mut compacted_partitions = 0;
 
         for topic in &manifest.topics {
             if !self.config.topics.is_empty() && !self.config.topics.contains(&topic.name) {
@@ -69,6 +75,8 @@ impl MessageCountCheck {
             let mut observed = Some(0i64);
             let mut topic_passed = true;
             let mut topic_complete = true;
+            // Read once, and only for a topic with a shortfall.
+            let mut policy = None;
             for partition in &topic.partitions {
                 let options = crate::config::RestoreOptions {
                     time_window_end: pitr_timestamp,
@@ -86,7 +94,8 @@ impl MessageCountCheck {
                     &options,
                 )
                 .await;
-                let scan = scan_partition(fetcher, &topic.name, partition.partition_id).await;
+                let scan =
+                    scan_partition(fetcher, &topic.name, partition.partition_id, |_| {}).await;
                 let mut errors = Vec::new();
                 let expected_count = match expected_count {
                     Ok(count) => {
@@ -105,10 +114,47 @@ impl MessageCountCheck {
                     total_restored += count;
                 }
                 let complete = errors.is_empty();
-                let passed = complete
+                let mut passed = complete
                     && expected_count
                         .zip(scan.observed)
                         .is_some_and(|(e, o)| (e - o).unsigned_abs() <= self.config.fail_threshold);
+                let mut compaction = None;
+                if complete && !passed && scan.observed < expected_count {
+                    if policy.is_none() {
+                        policy = Some(
+                            fetcher
+                                .topic_config(&topic.name)
+                                .await
+                                .map(|config| TopicPolicy::compacted(&config)),
+                        );
+                    }
+                    let comparison = match &policy {
+                        Some(Ok(Some(policy))) => Some(
+                            compare_keys(
+                                fetcher,
+                                storage,
+                                (&topic.name, partition.partition_id),
+                                &segments,
+                                &options,
+                                policy,
+                            )
+                            .await,
+                        ),
+                        Some(Err(error)) => Some(Err(format!(
+                            "Cannot read the topic's cleanup.policy, so the shortfall may be \
+                             compaction: {error}"
+                        ))),
+                        Some(Ok(None)) | None => None,
+                    };
+                    compaction = comparison.map(|comparison| match comparison {
+                        Ok((lost, data)) => {
+                            passed = lost <= self.config.fail_threshold;
+                            compacted_partitions += usize::from(passed);
+                            data
+                        }
+                        Err(error) => serde_json::json!({ "error": error }),
+                    });
+                }
                 topic_passed &= passed;
                 topic_complete &= complete;
                 expected = expected.zip(expected_count).map(|(sum, n)| sum + n);
@@ -129,6 +175,9 @@ impl MessageCountCheck {
                 row["scan_reached_offset"] = serde_json::json!(scan.reached);
                 row["high_watermark"] = serde_json::json!(scan.high_watermark);
                 row["last_stable_offset"] = serde_json::json!(scan.last_stable_offset);
+                if let Some(compaction) = compaction {
+                    row["compaction"] = compaction;
+                }
                 row["error"] = serde_json::json!((!errors.is_empty()).then(|| errors.join("; ")));
                 if !passed {
                     // Retain the previous discrepancy keys for existing JSON consumers.
@@ -173,6 +222,12 @@ impl MessageCountCheck {
             "{} topics; {total_expected} messages expected, {total_restored} restored; {} discrepancies",
             topic_counts.len(), discrepancies.len()
         );
+        if compacted_partitions > 0 {
+            detail.push_str(&format!(
+                "; {compacted_partitions} compacted partition(s) hold fewer records than the \
+                 archive, with the latest archived value of every key verified"
+            ));
+        }
         if !counts_complete {
             detail.push_str(
                 "; INCOMPLETE counts: see partition errors (unknown counts are not zero)",
@@ -195,6 +250,38 @@ impl MessageCountCheck {
             duration_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Compare the latest archived value of every key with the cluster. Returns
+/// how many keys lost theirs, and the evidence.
+async fn compare_keys(
+    fetcher: &dyn PartitionFetcher,
+    storage: &dyn crate::storage::StorageBackend,
+    (topic, partition): (&str, i32),
+    segments: &[&crate::manifest::SegmentMetadata],
+    options: &crate::config::RestoreOptions,
+    policy: &TopicPolicy,
+) -> std::result::Result<(u64, serde_json::Value), String> {
+    let mut latest = LatestValues::default();
+    crate::restore::helpers::for_each_archive_record(storage, topic, segments, options, |r| {
+        latest.archived(r)
+    })
+    .await
+    .map_err(|error| format!("Cannot read the backup to compare it by key: {error}"))?;
+    let scan = scan_partition(fetcher, topic, partition, |r| latest.on_cluster(r, policy)).await;
+    if let Some(error) = scan.error {
+        return Err(format!("Cannot compare the topic by key: {error}"));
+    }
+    let keys = latest.finish();
+    let data = serde_json::json!({
+        "cleanup_policy": policy.cleanup_policy,
+        "keys_compared": keys.compared,
+        "keys_missing": keys.missing,
+        "keys_outdated": keys.outdated,
+        "keys_updated_after_backup": keys.updated,
+        "records_without_key": keys.records_without_key,
+    });
+    Ok((keys.lost(), data))
 }
 
 fn comparison(
@@ -237,6 +324,7 @@ async fn scan_partition(
     fetcher: &dyn PartitionFetcher,
     topic: &str,
     partition: i32,
+    mut visit: impl FnMut(&crate::manifest::BackupRecord) + Send,
 ) -> PartitionScan {
     let mut scan = PartitionScan::default();
     let result: Result<i64> = async {
@@ -268,7 +356,10 @@ async fn scan_partition(
                 continue;
             }
             stalled = 0;
-            count += response.records.iter().filter(|r| r.offset >= offset && r.offset < latest).count() as i64;
+            for record in response.records.iter().filter(|r| r.offset >= offset && r.offset < latest) {
+                count += 1;
+                visit(record);
+            }
             offset = response.next_offset.min(latest);
             scan.reached = Some(offset);
         }
@@ -287,7 +378,7 @@ async fn count_partition(
     topic: &str,
     partition: i32,
 ) -> Result<(i64, i64, i64)> {
-    let scan = scan_partition(fetcher, topic, partition).await;
+    let scan = scan_partition(fetcher, topic, partition, |_| {}).await;
     if let Some(error) = scan.error {
         return Err(crate::Error::Config(error));
     }
@@ -329,6 +420,9 @@ pub fn diagnostic_lines(result: &ValidationResult) -> Vec<String> {
                         number(&partition["scan_reached_offset"]),
                         partition["scan_complete"]
                     ));
+                    if let Some(line) = compaction_line(&partition["compaction"]) {
+                        lines.push(line);
+                    }
                     if let Some(error) = partition["error"].as_str() {
                         lines.push(format!("Error: {error}"));
                     }
@@ -337,6 +431,32 @@ pub fn diagnostic_lines(result: &ValidationResult) -> Vec<String> {
         }
     }
     lines
+}
+
+fn compaction_line(compaction: &serde_json::Value) -> Option<String> {
+    if let Some(error) = compaction["error"].as_str() {
+        return Some(format!("Compaction: not checked. {error}"));
+    }
+    let policy = compaction["cleanup_policy"].as_str()?;
+    let lost = ["keys_missing", "keys_outdated"]
+        .iter()
+        .filter_map(|k| compaction[k].as_u64())
+        .sum::<u64>();
+    Some(format!(
+        "Compaction: cleanup.policy={policy}; {} keys compared by latest value: {} missing, {} \
+         outdated, {} updated after the backup; {} archived records without a key. {}",
+        number(&compaction["keys_compared"]),
+        number(&compaction["keys_missing"]),
+        number(&compaction["keys_outdated"]),
+        number(&compaction["keys_updated_after_backup"]),
+        number(&compaction["records_without_key"]),
+        if lost == 0 {
+            "Kafka compacted the topic after it was written; nothing else is missing"
+        } else {
+            "Compaction keeps the latest value of a key, so it does not explain these; retention \
+             (compact,delete) or a deletion after the backup can"
+        }
+    ))
 }
 
 fn number(value: &serde_json::Value) -> String {
@@ -364,12 +484,15 @@ mod tests {
     use super::*;
     use crate::kafka::FetchResponse;
     use crate::manifest::BackupRecord;
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
 
+    #[derive(Default)]
     struct Source {
         bounds: (i64, i64),
         pages: Mutex<VecDeque<FetchResponse>>,
+        /// `None`: reading the topic configuration fails.
+        config: Option<HashMap<String, String>>,
     }
 
     #[async_trait]
@@ -393,6 +516,11 @@ mod tests {
         ) -> Result<FetchResponse> {
             assert_eq!(isolation, IsolationLevel::ReadCommitted);
             Ok(self.pages.lock().unwrap().pop_front().unwrap_or_default())
+        }
+        async fn topic_config(&self, topic: &str) -> Result<HashMap<String, String>> {
+            self.config
+                .clone()
+                .ok_or_else(|| crate::Error::Config(format!("{topic}: TOPIC_AUTHORIZATION_FAILED")))
         }
     }
 
@@ -424,6 +552,7 @@ mod tests {
                 page(&[], 10),
                 page(&[10], 12),
             ])),
+            ..Default::default()
         };
         assert_eq!(
             count_partition(&source, "orders", 0).await.unwrap(),
@@ -436,6 +565,7 @@ mod tests {
         let source = Source {
             bounds: (4, 8),
             pages: Mutex::new(VecDeque::from([page(&[4, 7, 8, 9], 10)])),
+            ..Default::default()
         };
         assert_eq!(
             count_partition(&source, "orders", 0).await.unwrap(),
@@ -448,6 +578,7 @@ mod tests {
         let source = Source {
             bounds: (4, 8),
             pages: Mutex::new(VecDeque::new()),
+            ..Default::default()
         };
         assert!(count_partition(&source, "orders", 0).await.is_err());
     }
@@ -456,6 +587,7 @@ mod tests {
         let source = Source {
             bounds: (9, 9),
             pages: Mutex::new(VecDeque::new()),
+            ..Default::default()
         };
         assert_eq!(
             count_partition(&source, "orders", 0).await.unwrap(),
@@ -470,6 +602,7 @@ mod tests {
         let source = Source {
             bounds: (4, 8),
             pages: Mutex::new(VecDeque::from([response])),
+            ..Default::default()
         };
         assert!(count_partition(&source, "orders", 0)
             .await
@@ -483,6 +616,7 @@ mod tests {
         let source = Source {
             bounds: (4, 8),
             pages: Mutex::new(VecDeque::from([page(&[], 4), page(&[4, 7], 8)])),
+            ..Default::default()
         };
         assert_eq!(
             count_partition(&source, "orders", 0).await.unwrap(),
@@ -520,6 +654,7 @@ mod tests {
                 page(&[0, 1, 2], 3),
                 page(&[0, 1, 2], 3),
             ])),
+            ..Default::default()
         };
         let result = MessageCountCheck::new(MessageCountConfig {
             topics: vec!["balanced-but-wrong".into(), "control".into()],
@@ -563,6 +698,7 @@ mod tests {
         let source = Source {
             bounds: (0, 5),
             pages: Mutex::new(VecDeque::new()),
+            ..Default::default()
         };
         let result = MessageCountCheck::new(Default::default())
             .run_counts(
@@ -594,6 +730,7 @@ mod tests {
         let source = Source {
             bounds: (0, 3),
             pages: Mutex::new(VecDeque::from([page(&[0, 1, 2], 3), page(&[0, 1, 2], 3)])),
+            ..Default::default()
         };
         let result = MessageCountCheck::new(MessageCountConfig {
             fail_threshold: 1,
@@ -619,6 +756,7 @@ mod tests {
         let source = Source {
             bounds: (0, 0),
             pages: Mutex::new(VecDeque::new()),
+            ..Default::default()
         };
         manifest.topics.remove(0);
         let result = MessageCountCheck::new(Default::default())
@@ -641,6 +779,7 @@ mod tests {
         let source = Source {
             bounds: (0, 1),
             pages: Mutex::new(VecDeque::from([page(&[0], 1)])),
+            ..Default::default()
         };
         // Partial PITR requires archive data; the segment is deliberately missing.
         let result = MessageCountCheck::new(Default::default())
@@ -663,5 +802,264 @@ mod tests {
             .contains("Cannot count backup records"));
         assert_eq!(result.data["counts_complete"], false);
         assert!(result.detail.contains("INCOMPLETE"));
+    }
+
+    // ---- Compacted topics (issue #288) ----
+
+    type Rec = (i64, Option<&'static str>, Option<&'static str>, i64);
+
+    /// `(offset, key, value)` with the offset as the timestamp.
+    fn rec(offset: i64, key: &'static str, value: &'static str) -> Rec {
+        (offset, Some(key), Some(value), offset)
+    }
+
+    fn records(list: &[Rec]) -> Vec<BackupRecord> {
+        list.iter()
+            .map(|&(offset, key, value, timestamp)| BackupRecord {
+                offset,
+                timestamp,
+                key: key.map(|k| k.as_bytes().to_vec()),
+                value: value.map(|v| v.as_bytes().to_vec()),
+                headers: vec![],
+            })
+            .collect()
+    }
+
+    /// Validate an archive holding `archive` against a cluster holding
+    /// `cluster` whose topic has these configs.
+    async fn validate(
+        archive: &[Rec],
+        cluster: &[Rec],
+        config: Option<&[(&str, &str)]>,
+        fail_threshold: u64,
+    ) -> ValidationResult {
+        use crate::segment::format::BinaryRecord;
+        let storage = std::sync::Arc::new(crate::storage::MemoryBackend::new());
+        let mut manifest = crate::manifest::BackupManifest::new("issue-288".into());
+        // Two segments, so the latest value of a key can be in either.
+        for (i, chunk) in records(archive)
+            .chunks(archive.len().div_ceil(2))
+            .enumerate()
+        {
+            let mut writer = crate::segment::SegmentWriter::new(
+                Default::default(),
+                storage.clone(),
+                std::sync::Arc::new(crate::metrics::PerformanceMetrics::new()),
+            );
+            for r in chunk {
+                writer
+                    .add_record(BinaryRecord {
+                        timestamp: r.timestamp,
+                        offset: r.offset,
+                        key: r.key.clone().map(Into::into),
+                        value: r.value.clone().map(Into::into),
+                        headers: vec![],
+                    })
+                    .unwrap();
+            }
+            let segment = writer.flush(&format!("s{i}.bin")).await.unwrap().unwrap();
+            manifest
+                .get_or_create_topic("t")
+                .get_or_create_partition(0)
+                .add_segment(segment);
+        }
+        let end = cluster.last().map_or(0, |r| r.0 + 1);
+        let all = || FetchResponse {
+            records: records(cluster),
+            next_offset: end,
+            ..Default::default()
+        };
+        let source = Source {
+            bounds: (0, end),
+            // One page for the count, one for the comparison by key.
+            pages: Mutex::new(VecDeque::from([all(), all()])),
+            config: config.map(|c| {
+                c.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            }),
+        };
+        MessageCountCheck::new(MessageCountConfig {
+            fail_threshold,
+            ..Default::default()
+        })
+        .run_counts(&manifest, &source, storage.as_ref(), None)
+        .await
+        .unwrap()
+    }
+
+    const COMPACT: Option<&[(&str, &str)]> = Some(&[("cleanup.policy", "compact")]);
+
+    fn compaction(result: &ValidationResult) -> &serde_json::Value {
+        &result.data["topic_counts"][0]["partitions"][0]["compaction"]
+    }
+
+    #[tokio::test]
+    async fn records_compacted_after_the_backup_are_not_a_shortfall() {
+        let archive = [
+            rec(0, "a", "1"),
+            rec(1, "b", "1"),
+            rec(2, "a", "2"),
+            rec(3, "b", "2"),
+            rec(4, "a", "3"),
+        ];
+        for policy in ["compact", "compact,delete", "delete, compact"] {
+            let config = [("cleanup.policy", policy)];
+            let result = validate(&archive, &archive[3..], Some(&config), 0).await;
+            assert_eq!(result.outcome, CheckOutcome::Passed, "{policy}");
+            assert_eq!(result.data["discrepancies"], serde_json::json!([]));
+            // The counts are reported as they are, with the reason.
+            let partition = &result.data["topic_counts"][0]["partitions"][0];
+            assert_eq!(partition["expected"], 5);
+            assert_eq!(partition["observed"], 2);
+            assert_eq!(partition["delta"], -3);
+            assert_eq!(partition["outcome"], "PASSED");
+            let compaction = compaction(&result);
+            assert_eq!(compaction["cleanup_policy"], policy);
+            assert_eq!(compaction["keys_compared"], 2);
+            assert_eq!(compaction["keys_missing"], 0);
+            assert_eq!(compaction["keys_outdated"], 0);
+            assert!(result.detail.contains("compact"), "{}", result.detail);
+            assert!(diagnostic_lines(&result)
+                .iter()
+                .any(|l| l.starts_with("Compaction:")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shortfall_without_compaction_still_fails() {
+        let archive = [rec(0, "a", "1"), rec(1, "a", "2")];
+        let config = [("cleanup.policy", "delete")];
+        let result = validate(&archive, &archive[1..], Some(&config), 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert!(compaction(&result).is_null());
+    }
+
+    /// Kafka cannot remove the latest record of a key, so its absence is
+    /// data loss on a compacted topic too.
+    #[tokio::test]
+    async fn a_missing_key_on_a_compacted_topic_fails() {
+        let archive = [rec(0, "a", "1"), rec(1, "b", "1"), rec(2, "a", "2")];
+        let result = validate(&archive, &archive[2..], COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert_eq!(compaction(&result)["keys_missing"], 1);
+        assert_eq!(
+            result.data["discrepancies"][0]["compaction"]["keys_missing"],
+            1
+        );
+    }
+
+    /// A restore that lost its tail still has every key, with old values.
+    #[tokio::test]
+    async fn a_key_left_with_an_outdated_value_fails() {
+        let archive = [rec(0, "a", "1"), rec(1, "b", "1"), rec(2, "a", "2")];
+        let result = validate(&archive, &archive[..2], COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert_eq!(compaction(&result)["keys_missing"], 0);
+        assert_eq!(compaction(&result)["keys_outdated"], 1);
+    }
+
+    #[tokio::test]
+    async fn tombstones_may_be_removed_but_must_not_be_undone() {
+        let archive = [
+            rec(0, "a", "1"),
+            rec(1, "b", "1"),
+            (2, Some("a"), None, 2),
+            rec(3, "b", "2"),
+        ];
+        // Kept, or removed after delete.retention.ms.
+        for cluster in [&archive[2..], &archive[3..]] {
+            let result = validate(&archive, cluster, COMPACT, 0).await;
+            assert_eq!(result.outcome, CheckOutcome::Passed, "{cluster:?}");
+        }
+        // The tombstone was lost, so the deleted value is back.
+        let result = validate(&archive, &[archive[0], archive[3]], COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert_eq!(compaction(&result)["keys_outdated"], 1);
+    }
+
+    /// An empty value is not a tombstone.
+    #[tokio::test]
+    async fn a_tombstone_in_place_of_an_empty_value_is_a_difference() {
+        let archive = [rec(0, "a", "1"), rec(1, "a", "")];
+        let cluster = [(1, Some("a"), None, 1)];
+        let result = validate(&archive, &cluster, COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+    }
+
+    /// The live source goes on being written: a newer value or a deletion
+    /// replaces the archived one.
+    #[tokio::test]
+    async fn values_written_after_the_backup_are_accepted() {
+        let archive = [
+            rec(0, "a", "1"),
+            rec(1, "a", "2"),
+            rec(2, "b", "1"),
+            rec(3, "b", "2"),
+        ];
+        let cluster = [rec(8, "a", "9"), (9, Some("b"), None, 9)];
+        let result = validate(&archive, &cluster, COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Passed);
+        assert_eq!(compaction(&result)["keys_updated_after_backup"], 2);
+    }
+
+    /// With LogAppendTime every restored record is "newer" than its archived
+    /// one, so the timestamp cannot excuse a different value.
+    #[tokio::test]
+    async fn append_time_does_not_excuse_an_outdated_value() {
+        let archive = [rec(0, "a", "1"), rec(1, "b", "1"), rec(2, "a", "2")];
+        let cluster = [(0, Some("a"), Some("1"), 99), (1, Some("b"), Some("1"), 99)];
+        let config = [
+            ("cleanup.policy", "compact"),
+            ("message.timestamp.type", "LogAppendTime"),
+        ];
+        let result = validate(&archive, &cluster, Some(&config), 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert_eq!(compaction(&result)["keys_outdated"], 1);
+        // The same cluster passes when the values are the archived ones.
+        let cluster = [(1, Some("b"), Some("1"), 99), (2, Some("a"), Some("2"), 99)];
+        let result = validate(&archive, &cluster, Some(&config), 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Passed);
+    }
+
+    /// The cleaner drops records without a key (written before the policy
+    /// changed from delete to compact).
+    #[tokio::test]
+    async fn records_without_a_key_are_reported_not_failed() {
+        let archive = [
+            (0, None, Some("x"), 0),
+            (1, None, Some("y"), 1),
+            rec(2, "a", "1"),
+        ];
+        let result = validate(&archive, &archive[2..], COMPACT, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Passed);
+        assert_eq!(compaction(&result)["records_without_key"], 2);
+    }
+
+    #[tokio::test]
+    async fn the_threshold_applies_to_keys_on_a_compacted_topic() {
+        let archive = [
+            rec(0, "a", "1"),
+            rec(1, "b", "1"),
+            rec(2, "c", "1"),
+            rec(3, "c", "2"),
+        ];
+        for (threshold, outcome) in [(0, CheckOutcome::Failed), (1, CheckOutcome::Passed)] {
+            let cluster = [archive[1], archive[3]];
+            let result = validate(&archive, &cluster, COMPACT, threshold).await;
+            assert_eq!(result.outcome, outcome, "threshold {threshold}");
+        }
+    }
+
+    /// Without DescribeConfigs permission the difference stays a failure,
+    /// and the result says what could not be checked.
+    #[tokio::test]
+    async fn an_unreadable_cleanup_policy_is_explained() {
+        let archive = [rec(0, "a", "1"), rec(1, "a", "2")];
+        let result = validate(&archive, &archive[1..], None, 0).await;
+        assert_eq!(result.outcome, CheckOutcome::Failed);
+        assert_eq!(result.data["counts_complete"], true);
+        let error = compaction(&result)["error"].as_str().unwrap();
+        assert!(error.contains("TOPIC_AUTHORIZATION_FAILED"), "{error}");
     }
 }
