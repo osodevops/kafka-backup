@@ -18,12 +18,10 @@ use tracing::{error, info};
 
 use super::schema_registry::{combine, print_pass, Snapshots};
 
-pub async fn run(config_path: &str, schema_only: bool) -> Result<()> {
+pub async fn run(config_path: &str, backup_id: Option<&str>, schema_only: bool) -> Result<()> {
     info!("Loading configuration from: {}", config_path);
 
-    let config_content = tokio::fs::read_to_string(config_path).await?;
-    let config_content = super::config::expand_env_vars(&config_content);
-    let mut config: Config = super::config::parse_config(&config_content)?;
+    let mut config: Config = super::config::load(config_path, backup_id).await?;
     // OAuth before any client exists: the token caches are shared by every
     // connection the engine opens.
     let oauth = super::oauth::apply(&mut config)?;

@@ -55,7 +55,8 @@ pub fn backend_from_path(path: &str) -> Result<Arc<dyn StorageBackend>> {
 }
 
 /// Resolve the storage backend and backup id from either `--config` (the
-/// backup/restore config file — its storage `prefix` and `backup_id` apply) or
+/// backup/restore config file — its storage `prefix` and, unless one is given
+/// here too, its `backup_id` apply) or
 /// an explicit `--path` + `--backup-id` pair. Shared by prune / describe /
 /// validate so the two conventions behave identically (issue #168).
 pub async fn resolve_target(
@@ -64,10 +65,8 @@ pub async fn resolve_target(
     backup_id: Option<&str>,
 ) -> Result<(Arc<dyn StorageBackend>, String)> {
     match (config, path, backup_id) {
-        (Some(config_path), None, None) => {
-            let content = tokio::fs::read_to_string(config_path).await?;
-            let content = super::config::expand_env_vars(&content);
-            let cfg = super::config::parse_config(&content)?;
+        (Some(config_path), None, backup_id) => {
+            let cfg = super::config::load(config_path, backup_id).await?;
             Ok((create_backend(&cfg.storage)?, cfg.backup_id))
         }
         (None, Some(path), Some(id)) => Ok((backend_from_path(path)?, id.to_string())),

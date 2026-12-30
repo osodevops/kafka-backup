@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.4] - 2026-12-30
+
+### Added
+- **The backup ID can be given on the command line or in the environment** ([#194](https://github.com/osodevops/kafka-backup/issues/194)). Every command that reads a configuration file takes `--backup-id`, which wins over `backup_id` in the file. The `BACKUP_ID` environment variable is used when neither the flag nor the file has one, so one configuration can serve many backups. It also stands in for `--backup-id` next to `--path`. The variable never overrides the file: strimzi-backup-operator sets it in every job, also where the configuration names the backup set to continue. See [Backup ID](docs/configuration.md#backup-id).
+
+### Changed
+- `describe`, `validate`, `prune` and `status` accept `--backup-id` together with `--config`; this was a usage error.
+
 ## [0.31.3] - 2026-12-30
 
 ### Fixed

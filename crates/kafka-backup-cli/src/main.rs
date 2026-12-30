@@ -1,12 +1,16 @@
 use std::io::IsTerminal;
 
 use anyhow::Result;
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{
+    builder::NonEmptyStringValueParser, ArgAction, Args, CommandFactory, Parser, Subcommand,
+    ValueEnum,
+};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod commands;
 
 use commands::cluster_args::{resolve_cluster, ClusterConfigArgs};
+use commands::config::{backup_id_from_env, BACKUP_ID_ENV};
 use commands::security_args::SecurityCliArgs;
 
 /// `--path` help for every subcommand that resolves it with
@@ -15,6 +19,22 @@ const STORAGE_PATH_HELP: &str = "Storage location: a local directory, file:///ab
 s3://bucket/prefix (S3-compatible stores: append ?endpoint=http://host:9000&region=...), \
 azure://account.blob.core.windows.net/container or gcs://bucket. \
 Credentials come from AWS_*, AZURE_* or GOOGLE_* environment variables";
+
+/// `--backup-id` of the commands that read it from a configuration file.
+#[derive(Args)]
+struct BackupIdOverride {
+    /// Backup ID to use instead of `backup_id` in the configuration file. A
+    /// file without one takes it from here or from the BACKUP_ID environment
+    /// variable
+    #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
+    backup_id: Option<String>,
+}
+
+impl BackupIdOverride {
+    fn get(&self) -> Option<&str> {
+        self.backup_id.as_deref()
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "kafka-backup")]
@@ -47,6 +67,32 @@ struct Cli {
     log_format: LogFormat,
 }
 
+/// The backup ID of a command that takes `--config`, or `--path` with a
+/// backup ID. With `--path`, `BACKUP_ID` stands in for a missing flag.
+fn backup_id_for_target(
+    command: &str,
+    config: Option<&str>,
+    path: Option<&str>,
+    flag: Option<String>,
+) -> Option<String> {
+    if config.is_some() {
+        return flag;
+    }
+    let backup_id = flag.or_else(backup_id_from_env);
+    if path.is_none() || backup_id.is_none() {
+        let mut cli = Cli::command();
+        cli.build();
+        cli.find_subcommand_mut(command)
+            .expect("a subcommand of this CLI")
+            .error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "pass either --config, or --path together with --backup-id (or BACKUP_ID)",
+            )
+            .exit();
+    }
+    backup_id
+}
+
 /// Format of the log lines written to stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum LogFormat {
@@ -67,6 +113,9 @@ enum Commands {
         #[arg(short, long)]
         config: String,
 
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
+
         /// Back up the Schema Registry only (the `schema_registry` section);
         /// do not connect to Kafka
         #[arg(long)]
@@ -85,6 +134,9 @@ enum Commands {
         /// Path to the YAML configuration file
         #[arg(short, long)]
         config: String,
+
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
 
         /// Restore the Schema Registry only (the `schema_registry` section,
         /// its url being the target registry); skip the Kafka records
@@ -112,7 +164,7 @@ enum Commands {
         path: Option<String>,
 
         /// Backup ID to show status for (for inspecting a completed backup)
-        #[arg(short, long, conflicts_with = "config")]
+        #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
         backup_id: Option<String>,
 
         /// Path to the offset database
@@ -120,7 +172,7 @@ enum Commands {
         db_path: Option<String>,
 
         /// Path to config file (for live monitoring of a running backup)
-        #[arg(short, long, conflicts_with_all = ["path", "backup_id"])]
+        #[arg(short, long, conflicts_with = "path")]
         config: Option<String>,
 
         /// Enable watch mode to continuously poll metrics (requires --config)
@@ -138,14 +190,14 @@ enum Commands {
     )]
     Validate {
         /// Path to the backup configuration file (storage + backup_id come from it)
-        #[arg(short, long, conflicts_with_all = ["path", "backup_id"])]
+        #[arg(short, long, conflicts_with = "path")]
         config: Option<String>,
 
-        #[arg(short, long, help = STORAGE_PATH_HELP, requires = "backup_id")]
+        #[arg(short, long, help = STORAGE_PATH_HELP)]
         path: Option<String>,
 
         /// Backup ID to validate
-        #[arg(short, long, requires = "path")]
+        #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
         backup_id: Option<String>,
 
         /// Deep validation: read every segment, verify its SHA-256, decode it
@@ -168,14 +220,14 @@ enum Commands {
     )]
     Prune {
         /// Path to the backup configuration file
-        #[arg(short, long, conflicts_with_all = ["path", "backup_id"])]
+        #[arg(short, long, conflicts_with = "path")]
         config: Option<String>,
 
-        #[arg(short, long, help = STORAGE_PATH_HELP, requires = "backup_id")]
+        #[arg(short, long, help = STORAGE_PATH_HELP)]
         path: Option<String>,
 
         /// Backup ID to prune
-        #[arg(short, long, requires = "path")]
+        #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
         backup_id: Option<String>,
 
         /// Prune segments older than this duration (30d, 12h, 1d12h, ...)
@@ -213,14 +265,14 @@ enum Commands {
     )]
     Describe {
         /// Path to the backup configuration file (storage + backup_id come from it)
-        #[arg(short, long, conflicts_with_all = ["path", "backup_id"])]
+        #[arg(short, long, conflicts_with = "path")]
         config: Option<String>,
 
-        #[arg(short, long, help = STORAGE_PATH_HELP, requires = "backup_id")]
+        #[arg(short, long, help = STORAGE_PATH_HELP)]
         path: Option<String>,
 
         /// Backup ID to describe
-        #[arg(short, long, requires = "path")]
+        #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
         backup_id: Option<String>,
 
         /// Output format (text, json, yaml)
@@ -233,6 +285,9 @@ enum Commands {
         /// Path to the restore configuration file
         #[arg(short, long)]
         config: String,
+
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
 
         /// Output format (text, json, yaml)
         #[arg(short, long, default_value = "text")]
@@ -250,7 +305,7 @@ enum Commands {
         path: String,
 
         /// Backup ID to show offset mapping for
-        #[arg(short, long)]
+        #[arg(short, long, env = BACKUP_ID_ENV, value_parser = NonEmptyStringValueParser::new())]
         backup_id: String,
 
         /// Output format (text, json, yaml, csv)
@@ -276,6 +331,9 @@ enum Commands {
         /// Path to the YAML configuration file
         #[arg(short, long)]
         config: String,
+
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
     },
 
     /// Reset consumer group offsets in parallel after a restore (~50x faster than sequential)
@@ -284,7 +342,7 @@ enum Commands {
         path: String,
 
         /// Backup ID with offset mapping
-        #[arg(short, long)]
+        #[arg(short, long, env = BACKUP_ID_ENV, value_parser = NonEmptyStringValueParser::new())]
         backup_id: String,
 
         /// Consumer groups to reset (comma-separated)
@@ -340,6 +398,9 @@ enum Commands {
         /// Path to the backup configuration file (mode must be 'backup')
         #[arg(short, long)]
         config: String,
+
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
     },
 }
 
@@ -474,7 +535,7 @@ enum OffsetResetAction {
         path: String,
 
         /// Backup ID to generate plan for
-        #[arg(short, long)]
+        #[arg(short, long, env = BACKUP_ID_ENV, value_parser = NonEmptyStringValueParser::new())]
         backup_id: String,
 
         /// Consumer groups to reset (comma-separated)
@@ -507,7 +568,7 @@ enum OffsetResetAction {
         path: String,
 
         /// Backup ID with offset mapping
-        #[arg(short, long)]
+        #[arg(short, long, env = BACKUP_ID_ENV, value_parser = NonEmptyStringValueParser::new())]
         backup_id: String,
 
         /// Consumer groups to reset (comma-separated)
@@ -531,7 +592,7 @@ enum OffsetResetAction {
         path: String,
 
         /// Backup ID with offset mapping
-        #[arg(short, long)]
+        #[arg(short, long, env = BACKUP_ID_ENV, value_parser = NonEmptyStringValueParser::new())]
         backup_id: String,
 
         /// Consumer groups to reset (comma-separated)
@@ -555,6 +616,9 @@ enum ValidationAction {
         /// Path to the validation configuration file
         #[arg(short, long)]
         config: String,
+
+        #[command(flatten)]
+        backup_id: BackupIdOverride,
 
         /// PITR timestamp override (epoch milliseconds)
         #[arg(long)]
@@ -653,15 +717,17 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Backup {
             config,
+            backup_id,
             schema_only,
         } => {
-            commands::backup::run(&config, schema_only).await?;
+            commands::backup::run(&config, backup_id.get(), schema_only).await?;
         }
         Commands::Restore {
             config,
+            backup_id,
             schema_only,
         } => {
-            commands::restore::run(&config, schema_only).await?;
+            commands::restore::run(&config, backup_id.get(), schema_only).await?;
         }
         Commands::List { path, backup_id } => {
             commands::list::run(&path, backup_id.as_deref()).await?;
@@ -674,6 +740,8 @@ async fn main() -> Result<()> {
             watch,
             interval,
         } => {
+            let backup_id =
+                backup_id_for_target("status", config.as_deref(), path.as_deref(), backup_id);
             commands::status::run(
                 path.as_deref(),
                 backup_id.as_deref(),
@@ -691,6 +759,8 @@ async fn main() -> Result<()> {
             deep,
             verify_sha256,
         } => {
+            let backup_id =
+                backup_id_for_target("validate", config.as_deref(), path.as_deref(), backup_id);
             commands::validate::run(
                 config.as_deref(),
                 path.as_deref(),
@@ -712,6 +782,8 @@ async fn main() -> Result<()> {
             force,
             format,
         } => {
+            let backup_id =
+                backup_id_for_target("prune", config.as_deref(), path.as_deref(), backup_id);
             commands::prune::run(
                 config.as_deref(),
                 path.as_deref(),
@@ -732,6 +804,8 @@ async fn main() -> Result<()> {
             backup_id,
             format,
         } => {
+            let backup_id =
+                backup_id_for_target("describe", config.as_deref(), path.as_deref(), backup_id);
             commands::describe::run(
                 config.as_deref(),
                 path.as_deref(),
@@ -742,10 +816,11 @@ async fn main() -> Result<()> {
         }
         Commands::ValidateRestore {
             config,
+            backup_id,
             format,
             schema_only,
         } => {
-            commands::validate_restore::run(&config, &format, schema_only).await?;
+            commands::validate_restore::run(&config, backup_id.get(), &format, schema_only).await?;
         }
         Commands::ShowOffsetMapping {
             path,
@@ -809,8 +884,8 @@ async fn main() -> Result<()> {
                 .await?;
             }
         },
-        Commands::ThreePhaseRestore { config } => {
-            commands::three_phase::run(&config).await?;
+        Commands::ThreePhaseRestore { config, backup_id } => {
+            commands::three_phase::run(&config, backup_id.get()).await?;
         }
         Commands::OffsetResetBulk {
             path,
@@ -925,10 +1000,12 @@ async fn main() -> Result<()> {
         Commands::Validation { action } => match action {
             ValidationAction::Run {
                 config,
+                backup_id,
                 pitr,
                 triggered_by,
             } => {
-                commands::validation::run(&config, pitr, triggered_by.as_deref()).await?;
+                commands::validation::run(&config, backup_id.get(), pitr, triggered_by.as_deref())
+                    .await?;
             }
             ValidationAction::EvidenceList { path, limit } => {
                 commands::validation::evidence_list(&path, limit).await?;
@@ -950,8 +1027,8 @@ async fn main() -> Result<()> {
                     .await?;
             }
         },
-        Commands::SnapshotGroups { config } => {
-            commands::snapshot_groups::run(&config).await?;
+        Commands::SnapshotGroups { config, backup_id } => {
+            commands::snapshot_groups::run(&config, backup_id.get()).await?;
         }
     }
 
@@ -961,7 +1038,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{error::ErrorKind, ArgAction, CommandFactory};
+    use clap::{error::ErrorKind, ArgAction};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -1119,5 +1196,24 @@ mod tests {
             missing.is_empty(),
             "--path without STORAGE_PATH_HELP: {missing:?}"
         );
+    }
+
+    /// Issue #194: every command that takes the backup ID from a
+    /// configuration file also takes `--backup-id`.
+    #[test]
+    fn every_config_command_takes_a_backup_id() {
+        fn walk(cmd: &clap::Command, name: &str, missing: &mut Vec<String>) {
+            let has = |long: &str| cmd.get_arguments().any(|a| a.get_long() == Some(long));
+            // `--config` next to `--cluster` only names the Kafka cluster.
+            if has("config") && !has("cluster") && !has("backup-id") {
+                missing.push(name.to_string());
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, &format!("{name} {}", sub.get_name()), missing);
+            }
+        }
+        let mut missing = Vec::new();
+        walk(&Cli::command(), "kafka-backup", &mut missing);
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }

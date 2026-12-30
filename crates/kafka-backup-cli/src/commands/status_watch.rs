@@ -282,13 +282,11 @@ fn parse_topic_partition_labels(metric_line: &str) -> Option<(String, i32)> {
 }
 
 /// Load config and extract metrics server settings.
-fn load_metrics_config(config_path: &str) -> Result<(MetricsConfig, String)> {
-    let config_content = std::fs::read_to_string(config_path)
-        .context(format!("Failed to read config file: {}", config_path))?;
-    let config_content = super::config::expand_env_vars(&config_content);
-
-    let config: Config =
-        super::config::parse_config(&config_content).context("Failed to parse config file")?;
+async fn load_metrics_config(
+    config_path: &str,
+    backup_id: Option<&str>,
+) -> Result<(MetricsConfig, String)> {
+    let config: Config = super::config::load(config_path, backup_id).await?;
 
     let metrics_config = config.metrics.unwrap_or_default();
     let backup_id = config.backup_id.clone();
@@ -455,8 +453,12 @@ fn display_status(status: &LiveStatus, backup_id: &str, interval: u64) {
 }
 
 /// Run watch mode to continuously poll and display backup status.
-pub async fn run_watch(config_path: &str, interval_secs: u64) -> Result<()> {
-    let (metrics_config, backup_id) = load_metrics_config(config_path)?;
+pub async fn run_watch(
+    config_path: &str,
+    backup_id: Option<&str>,
+    interval_secs: u64,
+) -> Result<()> {
+    let (metrics_config, backup_id) = load_metrics_config(config_path, backup_id).await?;
 
     if !metrics_config.enabled {
         anyhow::bail!(
@@ -527,8 +529,8 @@ pub async fn run_watch(config_path: &str, interval_secs: u64) -> Result<()> {
 }
 
 /// Run one-shot status from config (without watch mode).
-pub async fn run_from_config(config_path: &str) -> Result<()> {
-    let (metrics_config, backup_id) = load_metrics_config(config_path)?;
+pub async fn run_from_config(config_path: &str, backup_id: Option<&str>) -> Result<()> {
+    let (metrics_config, backup_id) = load_metrics_config(config_path, backup_id).await?;
 
     if !metrics_config.enabled {
         anyhow::bail!("Metrics server is disabled in config. Enable metrics to query live status.");

@@ -50,7 +50,31 @@ restore: { ... }
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
 | `mode` | string | Yes | - | Operation mode: `backup` or `restore` |
-| `backup_id` | string | Yes | - | Unique identifier for the backup |
+| `backup_id` | string | Yes, here or [elsewhere](#backup-id) | - | Unique identifier for the backup |
+
+### Backup ID
+
+The backup ID is taken from the first of these that is set:
+
+1. `--backup-id` on the command line
+2. `backup_id` in the configuration file
+3. the `BACKUP_ID` environment variable
+
+With `backup_id` left out of the file, one configuration serves many backups:
+
+```bash
+kafka-backup backup --config backup.yaml --backup-id "daily-$(date +%F)"
+BACKUP_ID=daily-2026-12-30 kafka-backup restore --config restore.yaml
+```
+
+`BACKUP_ID` does not override a `backup_id` in the file. To combine it with
+other text, reference it there: `backup_id: "orders-${BACKUP_ID}"` (see
+[Environment Variables](#environment-variables)). Commands that take `--path`
+use `BACKUP_ID` when `--backup-id` is missing, except `list`, where the ID
+narrows the listing.
+
+A new backup ID starts a new, full backup; the same one continues the backup
+set it names.
 
 ### Example
 
@@ -1663,9 +1687,9 @@ kafka-backup describe --path /path/to/storage --backup-id BACKUP_ID [OPTIONS]
 
 | Argument | Description |
 |----------|-------------|
-| `--config` | Backup configuration file — storage (including `prefix`) and `backup_id` are taken from it. Conflicts with `--path`/`--backup-id` |
-| `--path` | Path to storage location (requires `--backup-id`) |
-| `--backup-id` | Backup identifier (requires `--path`) |
+| `--config` | Backup configuration file — storage (including `prefix`) and, without `--backup-id`, `backup_id` are taken from it. Conflicts with `--path` |
+| `--path` | Path to storage location (requires a [backup ID](#backup-id)) |
+| `--backup-id` | Backup identifier; with `--config` it replaces the one in the file |
 | `--format` | Output format |
 
 ### Validate Command
@@ -1677,9 +1701,9 @@ kafka-backup validate --path /path/to/storage --backup-id BACKUP_ID [OPTIONS]
 
 | Argument | Description |
 |----------|-------------|
-| `--config` | Backup configuration file — storage (including `prefix`) and `backup_id` are taken from it. Conflicts with `--path`/`--backup-id` |
-| `--path` | Path to storage location (requires `--backup-id`) |
-| `--backup-id` | Backup identifier (requires `--path`) |
+| `--config` | Backup configuration file — storage (including `prefix`) and, without `--backup-id`, `backup_id` are taken from it. Conflicts with `--path` |
+| `--path` | Path to storage location (requires a [backup ID](#backup-id)) |
+| `--backup-id` | Backup identifier; with `--config` it replaces the one in the file |
 | `--deep` | Read every segment, verify its SHA-256 against the manifest (segments written since 0.21), decode it and check record count and offsets, and check each partition's contiguity |
 | `--verify-sha256` | Read every segment and verify its SHA-256 without decoding (faster than `--deep`), plus the contiguity check |
 
