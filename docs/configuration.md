@@ -1318,11 +1318,11 @@ restore:
 | `rate_limit_bytes_per_sec` | int | No | - | Rate limit for the whole restore (bytes/sec, the records' uncompressed encoded size), shared by every partition. Before 0.25 it was accepted but had no effect |
 | `circuit_breaker` | map | No | see [Circuit breaker](#circuit-breaker-backup-and-restore) | Kafka circuit-breaker settings (advisory) |
 
-Before a segment's records are produced, each is checked against the
-target topic's `max.message.bytes` (read once per topic with
+Records are read from a segment in chunks of about 16 MB of memory. Before a
+chunk's records are produced, each is checked against the target topic's `max.message.bytes` (read once per topic with
 DescribeConfigs). A record that does not fit even alone in a compressed
 batch fails the partition with the record's source topic, partition and
-offset, and the target topic's limit; nothing of that segment is produced.
+offset, and the target topic's limit; nothing of that chunk is produced.
 Raise `max.message.bytes` on the target topic and resume. Without
 DescribeConfigs permission the check is skipped (a warning is logged) and
 the broker rejects such a record with `RECORD_TOO_LARGE`.

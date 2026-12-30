@@ -60,9 +60,10 @@ pub use kafka::{
 pub use manifest::{
     BackupManifest, BackupRecord, ConsumerGroupOffset, ConsumerGroupOffsets, DryRunPartitionReport,
     DryRunRepartitioningInfo, DryRunReport, DryRunTopicReport, OffsetGap, OffsetGapReason,
-    OffsetLookupPrecision, OffsetMapping, OffsetMappingEntry, OffsetPair, PartitionBackup,
-    PartitionRestoreProgress, PartitionRestoreReport, RecordHeader, RestoreCheckpoint,
-    RestoreReport, SegmentMetadata, TargetOffsetLookup, TopicBackup, TopicRestoreReport,
+    OffsetLookupPrecision, OffsetMapping, OffsetMappingEntry, OffsetPair, OffsetRun, OffsetRuns,
+    PartitionBackup, PartitionRestoreProgress, PartitionRestoreReport, RecordHeader,
+    RestoreCheckpoint, RestoreReport, SegmentMetadata, TargetOffsetLookup, TopicBackup,
+    TopicRestoreReport,
 };
 pub use metrics::{
     create_instrumented_backend, ErrorType, InstrumentedStorageBackend, MetricsReport,

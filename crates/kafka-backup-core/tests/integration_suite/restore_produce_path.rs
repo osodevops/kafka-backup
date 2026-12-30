@@ -260,14 +260,14 @@ async fn lost_responses_are_retried_with_identical_bytes_and_written_once() {
     assert_eq!(log_digest(&log), source_digest(&source));
 
     // The offset mapping is exact.
-    let pairs = report
+    let runs = report
         .offset_mapping
         .detailed_mappings
         .get(&format!("{TOPIC}/0"))
         .expect("mapping for the partition");
-    assert_eq!(pairs.len(), 35);
-    for pair in pairs {
-        assert_eq!(pair.source_offset, pair.target_offset);
+    assert_eq!(runs.record_count(), 35);
+    for run in runs.runs() {
+        assert_eq!(run.source_start, run.target_start);
     }
 }
 

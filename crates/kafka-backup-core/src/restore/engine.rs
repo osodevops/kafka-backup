@@ -23,6 +23,7 @@ use crate::manifest::{
     SegmentMetadata, TopicBackup, TopicRestoreReport,
 };
 use crate::metrics::{PerformanceMetrics, PrometheusMetrics};
+use crate::segment::SegmentStream;
 use crate::storage::{create_backend, StorageBackend};
 use crate::{Error, Result};
 
@@ -2328,42 +2329,284 @@ impl RestorePartitionContext {
                 break;
             }
 
-            let mut records = match self.read_segment(segment).await {
-                Ok(r) => {
-                    self.storage_cb.record_success();
-                    self.health.mark_healthy("storage");
-                    self.telemetry.segment_processed();
-                    r
-                }
-                Err(e) => {
-                    self.storage_cb.record_failure();
-                    self.health
-                        .mark_degraded("storage", &format!("Read error: {}", e));
-                    return Err(e);
-                }
+            let read_failed = |e: Error| {
+                self.storage_cb.record_failure();
+                self.health
+                    .mark_degraded("storage", &format!("Read error: {}", e));
+                e
             };
+            let mut stream = SegmentStream::open(self.storage.as_ref(), segment)
+                .await
+                .map_err(read_failed)?;
+            self.storage_cb.record_success();
+            self.health.mark_healthy("storage");
+            overlap.next_segment();
+            let mut already_restored = 0;
+            let mut overlapping = 0;
+            let mut replayed = false;
+            let mut cancelled = false;
 
-            // Resume inside a segment: skip what an earlier run had
-            // acknowledged.
-            if resume_after >= 0 {
-                let before = records.len();
-                records.retain(|r| r.offset > resume_after);
-                if records.len() < before {
-                    info!(
-                        "{}:{}: resuming after source offset {} ({} record(s) of {} already \
-                         restored)",
-                        self.source_topic,
-                        self.source_partition,
-                        resume_after,
-                        before - records.len(),
-                        segment.key
+            // The segment is replayed chunk by chunk, so memory does not grow
+            // with its size (issue #274). It is complete once every chunk is
+            // acknowledged; until then the checkpoint has the last
+            // acknowledged offset inside it.
+            while let Some(mut records) = stream.next_chunk().map_err(read_failed)? {
+                // Resume inside a segment: skip what an earlier run had
+                // acknowledged.
+                if resume_after >= 0 {
+                    let before = records.len();
+                    records.retain(|r| r.offset > resume_after);
+                    already_restored += before - records.len();
+                }
+
+                // A legacy manifest can list overlapping segments: never
+                // produce a source offset twice.
+                overlapping += overlap.skip_restored(&mut records);
+
+                // Filter records by time window
+                let filtered_records = self.filter_records_by_time(records);
+
+                // Programmatic record filter (Keep / Drop / Tombstone), if set.
+                let (filtered_records, filter_outcome) = match &self.options.record_filter {
+                    Some(handle) => super::filter::apply_record_filter(
+                        &self.source_topic,
+                        filtered_records,
+                        handle,
+                    ),
+                    None => (filtered_records, super::filter::FilterOutcome::default()),
+                };
+                records_dropped_by_filter += filter_outcome.dropped;
+                records_tombstoned_by_filter += filter_outcome.tombstoned;
+
+                // Replay-time changes, in this order on both restore paths:
+                //  1. the embedder's `RecordTransform`, on the record as archived
+                //     (source schema IDs, archived headers); a failure stops the
+                //     partition before anything of this chunk is produced;
+                //  2. `rewrite_schema_ids` on keys and values;
+                //  3. the kafka-backup offset headers (strip, then inject), last,
+                //     so neither step above can alter or drop them.
+                // All three run once per chunk, before batches are planned and
+                // encoded: a retried batch resends identical bytes, and a resume
+                // checks its unsaved tail against exactly what was produced.
+                let mut filtered_records = super::transform::apply(
+                    &self.source_topic,
+                    filtered_records,
+                    self.options.record_transform.as_ref(),
+                )?;
+                super::helpers::rewrite_schema_ids(
+                    &mut filtered_records,
+                    &self.source_topic,
+                    self.source_partition,
+                    &self.options,
+                    &self.schema_ids,
+                )?;
+
+                if filtered_records.is_empty() {
+                    continue;
+                }
+
+                replayed = true;
+
+                // Track offset range locally, then update mapping once per chunk
+                // (avoids holding the shared mutex once per record — issue #197).
+                // The chunk's extremes are found by offset value, not by position,
+                // so this does not depend on the records being offset-ordered; the
+                // timestamps passed are the chunk's earliest / latest so the
+                // range's timestamp bounds match what the per-record path produced.
+                let mut min_offset = i64::MAX;
+                let mut max_offset = i64::MIN;
+                let mut min_ts = i64::MAX;
+                let mut max_ts = i64::MIN;
+                for record in &filtered_records {
+                    first_offset = first_offset.min(record.offset);
+                    last_offset = last_offset.max(record.offset);
+                    first_timestamp = first_timestamp.min(record.timestamp);
+                    last_timestamp = last_timestamp.max(record.timestamp);
+                    min_offset = min_offset.min(record.offset);
+                    max_offset = max_offset.max(record.offset);
+                    min_ts = min_ts.min(record.timestamp);
+                    max_ts = max_ts.max(record.timestamp);
+                }
+                {
+                    // filtered_records is non-empty here, so all extremes are set.
+                    let mut mapping = self.offset_mapping.lock().await;
+                    mapping.update_range(
+                        &self.target_topic,
+                        self.target_partition,
+                        min_offset,
+                        None,
+                        min_ts,
+                    );
+                    if max_offset != min_offset || max_ts != min_ts {
+                        mapping.update_range(
+                            &self.target_topic,
+                            self.target_partition,
+                            max_offset,
+                            None,
+                            max_ts,
+                        );
+                    }
+                }
+
+                // Drop the archive's kafka-backup headers if asked to, then add
+                // fresh original-offset headers if configured (header-based strategy)
+                let stripped_records =
+                    super::helpers::strip_offset_headers(filtered_records, &self.options);
+                let mut records_to_produce = super::helpers::inject_offset_headers(
+                    stripped_records,
+                    self.source_partition,
+                    &self.options,
+                );
+
+                // Records the interrupted run wrote after its last checkpoint
+                // save: verified against the target, mapped and acknowledged
+                // without producing them again.
+                if let Some(verifier) = tail.as_mut().filter(|t| t.remaining() > 0) {
+                    let (written, base) = verifier.match_written(&records_to_produce).await?;
+                    if written > 0 {
+                        let already: Vec<BackupRecord> =
+                            records_to_produce.drain(..written).collect();
+                        self.acknowledge(&progress, &already, &[(base, written)])
+                            .await;
+                        total_records += written as u64;
+                        total_bytes += record_bytes(&already);
+                    }
+                }
+                if records_to_produce.is_empty() {
+                    continue;
+                }
+
+                // Track bytes
+                let batch_bytes: u64 = record_bytes(&records_to_produce);
+
+                // A record larger than the target topic's max.message.bytes
+                // fails the partition before anything of this chunk is sent.
+                self.produce_path.check_record_sizes(
+                    &records_to_produce,
+                    super::produce_path::RecordOrigin {
+                        source_topic: &self.source_topic,
+                        source_partition: self.source_partition,
+                    },
+                    &self.target_topic,
+                    self.target_partition,
+                )?;
+
+                // Produce records in batches capped by record count and encoded
+                // bytes. Records the filter dropped are not
+                // mapped: `OffsetMapping::resolve_target_offset` resolves a
+                // committed offset that points at one to the next restored
+                // record, as it does for any other gap.
+                for range in self.produce_path.plan(&records_to_produce) {
+                    if self.cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    let batch = &records_to_produce[range];
+
+                    // Produce (routed to the partition leader, after the
+                    // restore-wide rate limit).
+                    match self
+                        .produce_path
+                        .produce(&self.target_topic, self.target_partition, batch, || {
+                            self.cancel.is_cancelled()
+                        })
+                        .await
+                    {
+                        // Stopped while waiting for the rate limit.
+                        Ok(None) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Ok(Some(produced)) => {
+                            self.kafka_cb.record_success();
+                            self.health.mark_healthy("kafka");
+
+                            // Capture offset mapping (Phase 2: detailed offset mapping)
+                            // Use per-sub-batch offsets for correct mapping when records
+                            // were split across multiple produce requests.
+                            // Collect pairs locally then take the mapping lock once
+                            // per produce batch (issue #197).
+                            let mut batch_pairs: Vec<crate::manifest::OffsetPair> =
+                                Vec::with_capacity(batch.len());
+                            let mut record_idx = 0;
+                            // A batch acknowledged through DUPLICATE_SEQUENCE_NUMBER
+                            // or reconciliation has derived offsets: the end of the
+                            // partition's previous batch, exact while this restore
+                            // is the partition's only writer.
+                            for (sub_base_offset, sub_count) in &produced.sub_batches {
+                                for j in 0..*sub_count {
+                                    let record = &batch[record_idx];
+                                    let target_offset = sub_base_offset + j as i64;
+
+                                    // The archived offset, never the
+                                    // x-original-offset header: a topic that was
+                                    // restored before it was backed up carries
+                                    // an older generation's (issue #286).
+                                    batch_pairs.push(crate::manifest::OffsetPair {
+                                        source_offset: record.offset,
+                                        target_offset,
+                                        timestamp: record.timestamp,
+                                    });
+                                    record_idx += 1;
+                                }
+                            }
+                            debug_assert_eq!(
+                                record_idx,
+                                batch.len(),
+                                "sub_batch_offsets total count ({}) != batch length ({})",
+                                record_idx,
+                                batch.len()
+                            );
+                            self.offset_mapping.lock().await.add_detailed_batch(
+                                &self.target_topic,
+                                self.target_partition,
+                                batch_pairs,
+                            );
+                            self.record_ack(&progress, batch, &produced.sub_batches)
+                                .await;
+                        }
+                        Err(e) => {
+                            self.kafka_cb.record_failure();
+                            self.health
+                                .mark_degraded("kafka", &format!("Produce error: {}", e));
+                            return Err(e);
+                        }
+                    }
+
+                    total_records += batch.len() as u64;
+                    self.metrics.record_records(batch.len() as u64);
+                    let bytes = record_bytes(batch);
+                    self.metrics.record_bytes(bytes, bytes);
+                    self.health.record_records(batch.len() as u64);
+                    self.telemetry.record_produced(
+                        &self.target_topic,
+                        self.target_partition,
+                        batch,
                     );
                 }
-            }
 
-            // A legacy manifest can list overlapping segments: never
-            // produce a source offset twice.
-            let overlapping = overlap.skip_restored(&mut records);
+                if cancelled {
+                    break;
+                }
+                total_bytes += batch_bytes;
+            }
+            if cancelled {
+                // The segment stays incomplete; the checkpoint has the
+                // acknowledged part of it.
+                stopped = true;
+                break;
+            }
+            if already_restored > 0 {
+                info!(
+                    "{}:{}: resuming after source offset {} ({} record(s) of {} already \
+                     restored)",
+                    self.source_topic,
+                    self.source_partition,
+                    resume_after,
+                    already_restored,
+                    segment.key
+                );
+            }
             if overlapping > 0 {
                 warn!(
                     "{}:{}: skipped {} record(s) in {} already restored from an overlapping \
@@ -2372,236 +2615,11 @@ impl RestorePartitionContext {
                 );
             }
 
-            // Filter records by time window
-            let filtered_records = self.filter_records_by_time(records);
+            self.telemetry.segment_processed();
+            segments_processed += u64::from(replayed);
 
-            // Programmatic record filter (Keep / Drop / Tombstone), if set.
-            let (filtered_records, filter_outcome) = match &self.options.record_filter {
-                Some(handle) => {
-                    super::filter::apply_record_filter(&self.source_topic, filtered_records, handle)
-                }
-                None => (filtered_records, super::filter::FilterOutcome::default()),
-            };
-            records_dropped_by_filter += filter_outcome.dropped;
-            records_tombstoned_by_filter += filter_outcome.tombstoned;
-
-            // Replay-time changes, in this order on both restore paths:
-            //  1. the embedder's `RecordTransform`, on the record as archived
-            //     (source schema IDs, archived headers); a failure stops the
-            //     partition before anything of this segment is produced;
-            //  2. `rewrite_schema_ids` on keys and values;
-            //  3. the kafka-backup offset headers (strip, then inject), last,
-            //     so neither step above can alter or drop them.
-            // All three run once per segment, before batches are planned and
-            // encoded: a retried batch resends identical bytes, and a resume
-            // checks its unsaved tail against exactly what was produced.
-            let mut filtered_records = super::transform::apply(
-                &self.source_topic,
-                filtered_records,
-                self.options.record_transform.as_ref(),
-            )?;
-            super::helpers::rewrite_schema_ids(
-                &mut filtered_records,
-                &self.source_topic,
-                self.source_partition,
-                &self.options,
-                &self.schema_ids,
-            )?;
-
-            if filtered_records.is_empty() {
-                // Mark segment as completed even if no records match
-                self.mark_segment_completed(&segment.key).await;
-                continue;
-            }
-
-            // Track offset range locally, then update mapping once per segment
-            // (avoids holding the shared mutex once per record — issue #197).
-            // The segment extremes are found by offset value, not by position,
-            // so this does not depend on the records being offset-ordered; the
-            // timestamps passed are the segment's earliest / latest so the
-            // range's timestamp bounds match what the per-record path produced.
-            let mut segment_min_offset = i64::MAX;
-            let mut segment_max_offset = i64::MIN;
-            let mut segment_min_ts = i64::MAX;
-            let mut segment_max_ts = i64::MIN;
-            for record in &filtered_records {
-                first_offset = first_offset.min(record.offset);
-                last_offset = last_offset.max(record.offset);
-                first_timestamp = first_timestamp.min(record.timestamp);
-                last_timestamp = last_timestamp.max(record.timestamp);
-                segment_min_offset = segment_min_offset.min(record.offset);
-                segment_max_offset = segment_max_offset.max(record.offset);
-                segment_min_ts = segment_min_ts.min(record.timestamp);
-                segment_max_ts = segment_max_ts.max(record.timestamp);
-            }
-            {
-                // filtered_records is non-empty here, so all extremes are set.
-                let mut mapping = self.offset_mapping.lock().await;
-                mapping.update_range(
-                    &self.target_topic,
-                    self.target_partition,
-                    segment_min_offset,
-                    None,
-                    segment_min_ts,
-                );
-                if segment_max_offset != segment_min_offset || segment_max_ts != segment_min_ts {
-                    mapping.update_range(
-                        &self.target_topic,
-                        self.target_partition,
-                        segment_max_offset,
-                        None,
-                        segment_max_ts,
-                    );
-                }
-            }
-
-            // Drop the archive's kafka-backup headers if asked to, then add
-            // fresh original-offset headers if configured (header-based strategy)
-            let stripped_records =
-                super::helpers::strip_offset_headers(filtered_records, &self.options);
-            let mut records_to_produce = super::helpers::inject_offset_headers(
-                stripped_records,
-                self.source_partition,
-                &self.options,
-            );
-
-            // Records the interrupted run wrote after its last checkpoint
-            // save: verified against the target, mapped and acknowledged
-            // without producing them again.
-            if let Some(verifier) = tail.as_mut().filter(|t| t.remaining() > 0) {
-                let (written, base) = verifier.match_written(&records_to_produce).await?;
-                if written > 0 {
-                    let already: Vec<BackupRecord> = records_to_produce.drain(..written).collect();
-                    self.acknowledge(&progress, &already, &[(base, written)])
-                        .await;
-                    total_records += written as u64;
-                    total_bytes += record_bytes(&already);
-                }
-            }
-            if records_to_produce.is_empty() {
-                segments_processed += 1;
-                self.mark_segment_completed(&segment.key).await;
-                continue;
-            }
-
-            // Track bytes
-            let batch_bytes: u64 = record_bytes(&records_to_produce);
-
-            // A record larger than the target topic's max.message.bytes
-            // fails the partition before anything of this segment is sent.
-            self.produce_path.check_record_sizes(
-                &records_to_produce,
-                super::produce_path::RecordOrigin {
-                    source_topic: &self.source_topic,
-                    source_partition: self.source_partition,
-                },
-                &self.target_topic,
-                self.target_partition,
-            )?;
-
-            // Produce records in batches capped by record count and encoded
-            // bytes. Records the filter dropped are not
-            // mapped: `OffsetMapping::resolve_target_offset` resolves a
-            // committed offset that points at one to the next restored
-            // record, as it does for any other gap.
-            let mut cancelled = false;
-            for range in self.produce_path.plan(&records_to_produce) {
-                if self.cancel.is_cancelled() {
-                    cancelled = true;
-                    break;
-                }
-                let batch = &records_to_produce[range];
-
-                // Produce (routed to the partition leader, after the
-                // restore-wide rate limit).
-                match self
-                    .produce_path
-                    .produce(&self.target_topic, self.target_partition, batch, || {
-                        self.cancel.is_cancelled()
-                    })
-                    .await
-                {
-                    // Stopped while waiting for the rate limit.
-                    Ok(None) => {
-                        cancelled = true;
-                        break;
-                    }
-                    Ok(Some(produced)) => {
-                        self.kafka_cb.record_success();
-                        self.health.mark_healthy("kafka");
-
-                        // Capture offset mapping (Phase 2: detailed offset mapping)
-                        // Use per-sub-batch offsets for correct mapping when records
-                        // were split across multiple produce requests.
-                        // Collect pairs locally then take the mapping lock once
-                        // per produce batch (issue #197).
-                        let mut batch_pairs: Vec<crate::manifest::OffsetPair> =
-                            Vec::with_capacity(batch.len());
-                        let mut record_idx = 0;
-                        // A batch acknowledged through DUPLICATE_SEQUENCE_NUMBER
-                        // or reconciliation has derived offsets: the end of the
-                        // partition's previous batch, exact while this restore
-                        // is the partition's only writer.
-                        for (sub_base_offset, sub_count) in &produced.sub_batches {
-                            for j in 0..*sub_count {
-                                let record = &batch[record_idx];
-                                let target_offset = sub_base_offset + j as i64;
-
-                                // The archived offset, never the
-                                // x-original-offset header: a topic that was
-                                // restored before it was backed up carries
-                                // an older generation's (issue #286).
-                                batch_pairs.push(crate::manifest::OffsetPair {
-                                    source_offset: record.offset,
-                                    target_offset,
-                                    timestamp: record.timestamp,
-                                });
-                                record_idx += 1;
-                            }
-                        }
-                        debug_assert_eq!(
-                            record_idx,
-                            batch.len(),
-                            "sub_batch_offsets total count ({}) != batch length ({})",
-                            record_idx,
-                            batch.len()
-                        );
-                        self.offset_mapping.lock().await.add_detailed_batch(
-                            &self.target_topic,
-                            self.target_partition,
-                            batch_pairs,
-                        );
-                        self.record_ack(&progress, batch, &produced.sub_batches)
-                            .await;
-                    }
-                    Err(e) => {
-                        self.kafka_cb.record_failure();
-                        self.health
-                            .mark_degraded("kafka", &format!("Produce error: {}", e));
-                        return Err(e);
-                    }
-                }
-
-                total_records += batch.len() as u64;
-                self.metrics.record_records(batch.len() as u64);
-                let bytes = record_bytes(batch);
-                self.metrics.record_bytes(bytes, bytes);
-                self.health.record_records(batch.len() as u64);
-                self.telemetry
-                    .record_produced(&self.target_topic, self.target_partition, batch);
-            }
-
-            if cancelled {
-                // The segment stays incomplete; the checkpoint has the
-                // acknowledged part of it.
-                stopped = true;
-                break;
-            }
-
-            total_bytes += batch_bytes;
-            segments_processed += 1;
-
-            // Mark segment as completed: all its records are acknowledged
+            // Mark segment as completed: all its records are acknowledged, or
+            // none of them matched
             self.mark_segment_completed(&segment.key).await;
         }
 
@@ -2726,10 +2744,6 @@ impl RestorePartitionContext {
                 s.overlaps_time_window(self.options.time_window_start, self.options.time_window_end)
             })
             .collect()
-    }
-
-    async fn read_segment(&self, segment: &SegmentMetadata) -> Result<Vec<BackupRecord>> {
-        super::helpers::read_segment(self.storage.as_ref(), segment).await
     }
 
     fn filter_records_by_time(&self, records: Vec<BackupRecord>) -> Vec<BackupRecord> {

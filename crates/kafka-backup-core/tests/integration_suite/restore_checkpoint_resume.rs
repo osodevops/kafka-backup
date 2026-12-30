@@ -230,9 +230,9 @@ async fn killed_restore_resumes_with_zero_duplicates_and_nothing_missing() {
         "only the rest was produced"
     );
     // The resumed run's offset mapping covers the verified tail too.
-    let pairs = &report.offset_mapping.detailed_mappings[&format!("{TOPIC}/0")];
-    assert_eq!(pairs.len(), 100);
-    assert!(pairs.iter().all(|p| p.source_offset == p.target_offset));
+    let runs = &report.offset_mapping.detailed_mappings[&format!("{TOPIC}/0")];
+    assert_eq!(runs.record_count(), 100);
+    assert!(runs.runs().iter().all(|r| r.source_start == r.target_start));
     let cp = read_checkpoint(&cp_path);
     assert!(cp.stopped_cleanly);
     assert_eq!(

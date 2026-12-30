@@ -295,8 +295,8 @@ The offset mapping report contains:
   },
   "detailed_mappings": {
     "orders/0": [
-      { "source_offset": 0, "target_offset": 5000, "timestamp": 1700000000000 },
-      { "source_offset": 1, "target_offset": 5001, "timestamp": 1700000001000 }
+      { "source_start": 0, "target_start": 5000, "len": 400 },
+      { "source_start": 402, "target_start": 5400, "len": 599 }
     ]
   },
   "consumer_groups": {
@@ -317,6 +317,15 @@ The offset mapping report contains:
   "created_at": 1700002000000
 }
 ```
+
+`detailed_mappings` has the exact target offset of every restored record, as
+runs of consecutive records: source offset `source_start + i` was restored to
+`target_start + i`, for `i` from 0 to `len - 1`. A partition restored without
+gaps is one run; a new one starts after each gap in the source or target
+offsets. (In the example, source offsets 400 and 401 were not in the backup.)
+Reports written before 0.32.0 have one entry per record with `source_offset`,
+`target_offset` and `timestamp`. They can still be used with this version;
+earlier versions cannot read the new form.
 
 ### How committed offsets are translated
 
@@ -340,7 +349,7 @@ and made the group skip records it had never consumed.
 Records dropped by a record filter are not written to `detailed_mappings`;
 they need no entry.
 
-**Approximate offsets.** Without per-record entries for a partition (a mapping
+**Approximate offsets.** Without `detailed_mappings` for a partition (a mapping
 that only has the `entries` range, for example one built by hand), the target
 offset is linearly interpolated over the range and is approximate. The reset
 plan marks such partitions with `"approximate": true` in JSON, `~` in the text

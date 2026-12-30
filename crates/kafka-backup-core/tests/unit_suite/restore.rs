@@ -218,10 +218,11 @@ fn offset_mapping_add_detailed() {
     let key = "orders/0";
     assert!(mapping.detailed_mappings.contains_key(key));
 
-    let pairs = &mapping.detailed_mappings[key];
-    assert_eq!(pairs.len(), 2);
-    assert_eq!(pairs[0].source_offset, 100);
-    assert_eq!(pairs[0].target_offset, 0);
+    let runs = mapping.detailed_mappings[key].runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].source_start, 100);
+    assert_eq!(runs[0].target_start, 0);
+    assert_eq!(runs[0].len, 2);
 }
 
 #[test]

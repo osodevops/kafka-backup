@@ -52,6 +52,7 @@ pub mod issue_197_broker_pause;
 pub mod issue_197_circuit_breaker;
 pub mod issue_224_group_coordinator;
 pub mod issue_251_restore_metrics;
+pub mod issue_274_segment_chunks;
 pub mod issue_286_offset_headers;
 pub mod issue_56_missing_topic;
 pub mod issue_57_incremental_snapshot_target;
