@@ -211,8 +211,21 @@ pub(crate) async fn count_archive_records(
         return Ok(ordered.iter().map(|s| s.record_count).sum());
     }
     let mut count = 0;
+    for_each_archive_record(storage, topic, segments, options, |_| count += 1).await?;
+    Ok(count)
+}
+
+/// Read the records replay would select from one partition's segments, in
+/// offset order, one segment in memory at a time.
+pub(crate) async fn for_each_archive_record(
+    storage: &dyn StorageBackend,
+    topic: &str,
+    segments: &[&SegmentMetadata],
+    options: &RestoreOptions,
+    mut visit: impl FnMut(&BackupRecord),
+) -> Result<()> {
     let mut overlap = OverlapGuard::default();
-    for segment in ordered {
+    for segment in segments_in_offset_order(segments.iter().copied()) {
         let mut records = read_segment(storage, segment).await?;
         overlap.skip_restored(&mut records);
         let records = filter_records_by_time(records, options);
@@ -220,9 +233,9 @@ pub(crate) async fn count_archive_records(
             Some(filter) => super::filter::apply_record_filter(topic, records, filter).0,
             None => records,
         };
-        count += records.len() as i64;
+        records.iter().for_each(&mut visit);
     }
-    Ok(count)
+    Ok(())
 }
 
 /// Remembers the highest source offset already restored for one source
