@@ -3,6 +3,7 @@ use kafka_backup_core::BackupManifest;
 use tracing::info;
 
 use super::storage_path::resolve_target;
+use super::text_box::TextBox;
 
 /// Describe command output format
 pub enum OutputFormat {
@@ -51,83 +52,70 @@ pub async fn run(
 }
 
 fn print_manifest_text(manifest: &BackupManifest) {
-    println!("╔══════════════════════════════════════════════════════════════════════╗");
-    println!("║                         BACKUP MANIFEST                              ║");
-    println!("╠══════════════════════════════════════════════════════════════════════╣");
-    println!("║ Backup ID:      {:55} ║", manifest.backup_id);
+    let mut report = TextBox::new("BACKUP MANIFEST");
+    report.rule();
+    report.text(format!("Backup ID:      {}", manifest.backup_id));
 
     let created_str = chrono::DateTime::from_timestamp_millis(manifest.created_at)
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "Unknown".to_string());
-    println!("║ Created:        {:55} ║", created_str);
+    report.text(format!("Created:        {}", created_str));
 
     if let Some(cluster_id) = &manifest.source_cluster_id {
-        println!("║ Source Cluster: {:55} ║", cluster_id);
+        report.text(format!("Source Cluster: {}", cluster_id));
     }
     if !manifest.source_brokers.is_empty() {
-        println!(
-            "║ Source Brokers: {:55} ║",
+        report.text(format!(
+            "Source Brokers: {}",
             manifest.source_brokers.join(", ")
-        );
+        ));
     }
-    println!("║ Compression:    {:55} ║", manifest.compression);
-    println!(
-        "║ Isolation:      {:55} ║",
+    report.text(format!("Compression:    {}", manifest.compression));
+    report.text(format!(
+        "Isolation:      {}",
         match manifest.isolation_level {
             Some(level) => level.to_string(),
             // Manifests written before 0.25 always read uncommitted.
             None => "read_uncommitted (written before 0.25)".to_string(),
         }
-    );
-    println!("╠══════════════════════════════════════════════════════════════════════╣");
-    println!("║                              SUMMARY                                 ║");
-    println!("╠══════════════════════════════════════════════════════════════════════╣");
-    println!("║ Total Topics:   {:55} ║", manifest.topics.len());
+    ));
+    report.section("SUMMARY");
+    report.text(format!("Total Topics:   {}", manifest.topics.len()));
 
     let total_partitions: usize = manifest.topics.iter().map(|t| t.partitions.len()).sum();
-    println!("║ Total Partitions: {:53} ║", total_partitions);
+    report.text(format!("Total Partitions: {}", total_partitions));
 
-    println!("║ Total Segments: {:55} ║", manifest.total_segments());
-    println!("║ Total Records:  {:55} ║", manifest.total_records());
+    report.text(format!("Total Segments: {}", manifest.total_segments()));
+    report.text(format!("Total Records:  {}", manifest.total_records()));
     let total_gaps = manifest.total_gaps();
     if total_gaps > 0 {
         let offsets_missing: i64 = manifest.gaps().map(|(_, _, g)| g.offset_span()).sum();
-        println!(
-            "║ Data Gaps:      {:55} ║",
-            format!(
-                "{} ({} source offsets not captured)",
-                total_gaps, offsets_missing
-            )
-        );
+        report.text(format!(
+            "Data Gaps:      {} ({} source offsets not captured)",
+            total_gaps, offsets_missing
+        ));
     }
     let markers = manifest.total_control_records_skipped();
     let aborted = manifest.total_aborted_records_dropped();
     if markers > 0 || aborted > 0 {
-        println!(
-            "║ Not Archived:   {:55} ║",
-            format!("{markers} transaction markers, {aborted} aborted records")
-        );
+        report.text(format!(
+            "Not Archived:   {markers} transaction markers, {aborted} aborted records"
+        ));
     }
     let total_pruned = manifest.total_pruned();
     if total_pruned > 0 {
         let pruned_bytes: u64 = manifest.pruned().map(|(_, _, r)| r.bytes).sum();
-        println!(
-            "║ Pruned Ranges:  {:55} ║",
-            format!(
-                "{} ({} bytes deleted by retention)",
-                total_pruned, pruned_bytes
-            )
-        );
+        report.text(format!(
+            "Pruned Ranges:  {} ({} bytes deleted by retention)",
+            total_pruned, pruned_bytes
+        ));
     }
     if !manifest.missing_topics.is_empty() {
-        println!(
-            "║ Missing Topics: {:55} ║",
-            format!(
-                "{} (configured but absent at last run: {})",
-                manifest.missing_topics.len(),
-                manifest.missing_topics.join(", ")
-            )
-        );
+        report.text(format!(
+            "Missing Topics: {} (configured but absent at last run: {})",
+            manifest.missing_topics.len(),
+            manifest.missing_topics.join(", ")
+        ));
     }
 
     // Calculate total size
@@ -146,16 +134,19 @@ fn print_manifest_text(manifest: &BackupManifest) {
         .map(|s| s.uncompressed_size)
         .sum();
 
-    println!("║ Compressed Size: {:54} ║", format_bytes(total_compressed));
-    println!(
-        "║ Uncompressed Size: {:52} ║",
+    report.text(format!(
+        "Compressed Size: {}",
+        format_bytes(total_compressed)
+    ));
+    report.text(format!(
+        "Uncompressed Size: {}",
         format_bytes(total_uncompressed)
-    );
+    ));
 
     // Calculate compression ratio
     if total_uncompressed > 0 {
         let ratio = (total_compressed as f64 / total_uncompressed as f64) * 100.0;
-        println!("║ Compression Ratio: {:51.1}% ║", ratio);
+        report.text(format!("Compression Ratio: {:.1}%", ratio));
     }
 
     // Time range
@@ -181,16 +172,12 @@ fn print_manifest_text(manifest: &BackupManifest) {
         let max_str = chrono::DateTime::from_timestamp_millis(max)
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
             .unwrap_or_else(|| "Unknown".to_string());
-        println!("╠══════════════════════════════════════════════════════════════════════╣");
-        println!("║                            TIME RANGE                                ║");
-        println!("╠══════════════════════════════════════════════════════════════════════╣");
-        println!("║ Earliest: {:61} ║", min_str);
-        println!("║ Latest:   {:61} ║", max_str);
+        report.section("TIME RANGE");
+        report.text(format!("Earliest: {}", min_str));
+        report.text(format!("Latest:   {}", max_str));
     }
 
-    println!("╠══════════════════════════════════════════════════════════════════════╣");
-    println!("║                              TOPICS                                  ║");
-    println!("╠══════════════════════════════════════════════════════════════════════╣");
+    report.section("TOPICS");
 
     for topic in &manifest.topics {
         let topic_records: i64 = topic
@@ -201,11 +188,11 @@ fn print_manifest_text(manifest: &BackupManifest) {
             .sum();
         let topic_segments: usize = topic.partitions.iter().map(|p| p.segments.len()).sum();
 
-        println!("║                                                                      ║");
-        println!("║ Topic: {:64} ║", topic.name);
-        println!("║   Partitions: {:57} ║", topic.partitions.len());
-        println!("║   Segments:   {:57} ║", topic_segments);
-        println!("║   Records:    {:57} ║", topic_records);
+        report.text("");
+        report.text(format!("Topic: {}", topic.name));
+        report.text(format!("  Partitions: {}", topic.partitions.len()));
+        report.text(format!("  Segments:   {}", topic_segments));
+        report.text(format!("  Records:    {}", topic_records));
 
         // Per-partition details
         for partition in &topic.partitions {
@@ -219,54 +206,54 @@ fn print_manifest_text(manifest: &BackupManifest) {
                 });
 
             if p_records > 0 {
-                println!(
-                    "║     P{}: {} records, offsets {}-{} ({} segments) ║",
+                report.text(format!(
+                    "    P{}: {} records, offsets {}-{} ({} segments)",
                     partition.partition_id,
                     p_records,
                     offset_range.0,
                     offset_range.1,
                     partition.segments.len()
-                );
+                ));
             }
             if let (Some(end), Some(hw)) = (
                 partition.snapshot_end_offset,
                 partition.high_watermark_at_capture,
             ) {
                 if hw > end {
-                    println!(
-                        "║     P{}: snapshot ended at the last stable offset {} ({} offsets in open transactions below the high watermark {}) ║",
+                    report.text(format!(
+                        "    P{}: snapshot ended at the last stable offset {} ({} offsets in open transactions below the high watermark {})",
                         partition.partition_id,
                         end,
                         hw - end,
                         hw
-                    );
+                    ));
                 }
             }
             for gap in &partition.gaps {
-                println!(
-                    "║     P{}: DATA GAP offsets {}..{} ({} offsets not captured: {}) ║",
+                report.text(format!(
+                    "    P{}: DATA GAP offsets {}..{} ({} offsets not captured: {})",
                     partition.partition_id,
                     gap.start_offset,
                     gap.end_offset,
                     gap.offset_span(),
                     gap.reason
-                );
+                ));
             }
             for range in &partition.pruned {
-                println!(
-                    "║     P{}: PRUNED offsets {}..{} ({} segments, {} bytes: {}) ║",
+                report.text(format!(
+                    "    P{}: PRUNED offsets {}..{} ({} segments, {} bytes: {})",
                     partition.partition_id,
                     range.start_offset,
                     range.end_offset,
                     range.segments,
                     range.bytes,
                     range.reason
-                );
+                ));
             }
         }
     }
 
-    println!("╚══════════════════════════════════════════════════════════════════════╝");
+    report.print();
 }
 
 fn format_bytes(bytes: u64) -> String {

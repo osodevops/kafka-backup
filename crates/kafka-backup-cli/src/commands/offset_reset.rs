@@ -17,6 +17,7 @@ use kafka_backup_core::storage::{get_if_exists, StorageBackend};
 use tracing::{info, warn};
 
 use super::storage_path::backend_from_path;
+use super::text_box::TextBox;
 
 /// Output format for offset reset operations
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -285,43 +286,35 @@ fn output_plan(
 
 /// Print the offset reset plan in human-readable format
 fn print_plan_text(plan: &OffsetResetPlan) {
-    println!("╔══════════════════════════════════════════════════════════════════════════════╗");
-    println!("║                            OFFSET RESET PLAN                                 ║");
-    println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-    println!("║ Strategy: {:68} ║", format!("{:?}", plan.strategy));
-    println!(
-        "║ Dry Run: {:69} ║",
+    let mut report = TextBox::new("OFFSET RESET PLAN");
+    report.rule();
+    report.text(format!("Strategy: {:?}", plan.strategy));
+    report.text(format!(
+        "Dry Run: {}",
         if plan.dry_run { "Yes" } else { "No" }
-    );
-    println!("║ Groups: {:70} ║", plan.groups.len());
-    println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+    ));
+    report.text(format!("Groups: {}", plan.groups.len()));
 
     for group in &plan.groups {
-        println!("║ Group: {:71} ║", group.group_id);
-        println!(
-            "╟──────────────────────────────────────────────────────────────────────────────╢"
-        );
-        println!("║   Topic/Partition          │ Source Offset    │ Target Offset              ║");
-        println!("╟────────────────────────────┼──────────────────┼────────────────────────────╢");
-
-        for partition in &group.partitions {
-            let tp = format!("{}/{}", partition.topic, partition.partition);
-            let target = if partition.approximate {
-                format!("~{} (approximate)", partition.target_offset)
-            } else {
-                partition.target_offset.to_string()
-            };
-            println!(
-                "║   {:24} │ {:16} │ {:26} ║",
-                tp, partition.source_offset, target
-            );
-        }
-        println!(
-            "╟──────────────────────────────────────────────────────────────────────────────╢"
+        report.rule();
+        report.text(format!("Group: {}", group.group_id));
+        report.thin_rule();
+        report.table(
+            ["Topic/Partition", "Source Offset", "Target Offset"],
+            group.partitions.iter().map(|partition| {
+                [
+                    format!("{}/{}", partition.topic, partition.partition),
+                    partition.source_offset.to_string(),
+                    if partition.approximate {
+                        format!("~{} (approximate)", partition.target_offset)
+                    } else {
+                        partition.target_offset.to_string()
+                    },
+                ]
+            }),
         );
     }
-
-    println!("╚══════════════════════════════════════════════════════════════════════════════╝");
+    report.print();
 
     if plan
         .groups

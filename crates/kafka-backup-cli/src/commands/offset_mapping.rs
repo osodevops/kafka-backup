@@ -4,6 +4,7 @@ use kafka_backup_core::BackupManifest;
 use tracing::info;
 
 use super::storage_path::backend_from_path;
+use super::text_box::TextBox;
 
 pub async fn run(path: &str, backup_id: &str, format: &str) -> Result<()> {
     let storage = backend_from_path(path)?;
@@ -85,46 +86,36 @@ pub async fn run(path: &str, backup_id: &str, format: &str) -> Result<()> {
 }
 
 fn print_offset_mapping_text(mapping: &OffsetMapping, backup_id: &str) {
-    println!(
-        "╔══════════════════════════════════════════════════════════════════════════════════════╗"
-    );
-    println!(
-        "║                              OFFSET MAPPING REPORT                                   ║"
-    );
-    println!(
-        "╠══════════════════════════════════════════════════════════════════════════════════════╣"
-    );
-    println!("║ Backup ID: {:77} ║", backup_id);
-    println!(
-        "╠══════════════════════════════════════════════════════════════════════════════════════╣"
-    );
-    println!("║ Topic/Partition    │ Source Offset Range     │ First Timestamp        │ Last Timestamp          ║");
-    println!("╠════════════════════╪═════════════════════════╪════════════════════════╪═════════════════════════╣");
-
-    for entry in mapping.sorted_entries() {
-        let tp = format!("{}/{}", entry.topic, entry.partition);
-        let offset_range = format!(
-            "{} - {}",
-            entry.source_first_offset, entry.source_last_offset
-        );
-
-        let first_ts = chrono::DateTime::from_timestamp_millis(entry.first_timestamp)
+    let timestamp = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| entry.first_timestamp.to_string());
+            .unwrap_or_else(|| ms.to_string())
+    };
 
-        let last_ts = chrono::DateTime::from_timestamp_millis(entry.last_timestamp)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| entry.last_timestamp.to_string());
-
-        println!(
-            "║ {:18} │ {:23} │ {:22} │ {:23} ║",
-            tp, offset_range, first_ts, last_ts
-        );
-    }
-
-    println!(
-        "╚══════════════════════════════════════════════════════════════════════════════════════╝"
+    let mut report = TextBox::new("OFFSET MAPPING REPORT");
+    report.rule();
+    report.text(format!("Backup ID: {backup_id}"));
+    report.rule();
+    report.table(
+        [
+            "Topic/Partition",
+            "Source Offset Range",
+            "First Timestamp",
+            "Last Timestamp",
+        ],
+        mapping.sorted_entries().into_iter().map(|entry| {
+            [
+                format!("{}/{}", entry.topic, entry.partition),
+                format!(
+                    "{} - {}",
+                    entry.source_first_offset, entry.source_last_offset
+                ),
+                timestamp(entry.first_timestamp),
+                timestamp(entry.last_timestamp),
+            ]
+        }),
     );
+    report.print();
 
     // Print consumer group reset commands
     println!();

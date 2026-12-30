@@ -19,6 +19,7 @@ pub mod snapshot_groups;
 pub mod status;
 pub mod status_watch;
 pub mod storage_path;
+pub mod text_box;
 pub mod three_phase;
 pub mod validate;
 pub mod validate_restore;
