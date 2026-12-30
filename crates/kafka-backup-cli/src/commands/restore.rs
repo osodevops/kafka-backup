@@ -6,12 +6,10 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-pub async fn run(config_path: &str, schema_only: bool) -> Result<()> {
+pub async fn run(config_path: &str, backup_id: Option<&str>, schema_only: bool) -> Result<()> {
     info!("Loading configuration from: {}", config_path);
 
-    let config_content = tokio::fs::read_to_string(config_path).await?;
-    let config_content = super::config::expand_env_vars(&config_content);
-    let mut config: Config = super::config::parse_config(&config_content)?;
+    let mut config: Config = super::config::load(config_path, backup_id).await?;
     let oauth = super::oauth::apply(&mut config)?;
     super::sasl_plugin::populate_sasl_plugin_opt(&mut config.target)?;
 

@@ -23,9 +23,9 @@ pub async fn run(
     // Route to appropriate handler based on arguments
     if let Some(config_path) = config {
         if watch {
-            return status_watch::run_watch(config_path, interval).await;
+            return status_watch::run_watch(config_path, backup_id, interval).await;
         } else {
-            return status_watch::run_from_config(config_path).await;
+            return status_watch::run_from_config(config_path, backup_id).await;
         }
     }
 

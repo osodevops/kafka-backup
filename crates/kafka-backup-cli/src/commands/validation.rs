@@ -25,14 +25,22 @@ use kafka_backup_core::validation::{CheckOutcome, ValidationRunner};
 use super::storage_path::backend_from_path;
 
 /// Execute a full validation run: load manifest, connect to target, run checks, generate evidence.
-pub async fn run(config_path: &str, pitr: Option<i64>, triggered_by: Option<&str>) -> Result<()> {
+pub async fn run(
+    config_path: &str,
+    backup_id: Option<&str>,
+    pitr: Option<i64>,
+    triggered_by: Option<&str>,
+) -> Result<()> {
     let config_data = std::fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config file: {config_path}"))?;
     // `${ENV}` references (OAuth client secrets, SASL passwords), as in
     // every other command's configuration.
     let config_data = super::config::expand_env_vars(&config_data);
-    let mut config: ValidationConfig =
-        serde_yaml::from_str(&config_data).with_context(|| "Failed to parse validation config")?;
+    let config_data = super::config::fill_backup_id(config_data, backup_id)?;
+    let mut config: ValidationConfig = serde_yaml::from_str(&config_data)
+        .map_err(super::config::explain_missing_backup_id)
+        .with_context(|| "Failed to parse validation config")?;
+    super::config::override_backup_id(&mut config.backup_id, backup_id);
 
     // OAuth and GSSAPI for the target cluster, before anything connects.
     let oauth = config.oauth.clone();
