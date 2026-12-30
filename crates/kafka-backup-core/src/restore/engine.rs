@@ -922,7 +922,7 @@ impl RestoreEngine {
             || restore_options.consumer_group_strategy == OffsetStrategy::HeaderBased
         {
             info!(
-                "Adding {}, {} and {} headers to every produced record (include_original_offset_header / header-based strategy)",
+                "Setting the {}, {} and {} headers (binary little-endian integers) on every produced record, in place of archived ones (include_original_offset_header / header-based strategy)",
                 crate::offset_headers::X_ORIGINAL_OFFSET,
                 crate::offset_headers::X_ORIGINAL_TIMESTAMP,
                 crate::offset_headers::X_SOURCE_PARTITION
@@ -2547,11 +2547,12 @@ impl RestorePartitionContext {
                                 let record = &batch[record_idx];
                                 let target_offset = sub_base_offset + j as i64;
 
-                                // Extract source offset from header (if available) or use record offset
-                                let source_offset = self.extract_source_offset(record);
-
+                                // The archived offset, never the
+                                // x-original-offset header: a topic that was
+                                // restored before it was backed up carries
+                                // an older generation's (issue #286).
                                 batch_pairs.push(crate::manifest::OffsetPair {
-                                    source_offset,
+                                    source_offset: record.offset,
                                     target_offset,
                                     timestamp: record.timestamp,
                                 });
@@ -2698,7 +2699,7 @@ impl RestorePartitionContext {
             .iter()
             .enumerate()
             .map(|(i, r)| crate::manifest::OffsetPair {
-                source_offset: self.extract_source_offset(r),
+                source_offset: r.offset,
                 target_offset: base + i as i64,
                 timestamp: r.timestamp,
             })
@@ -2734,27 +2735,6 @@ impl RestorePartitionContext {
     fn filter_records_by_time(&self, records: Vec<BackupRecord>) -> Vec<BackupRecord> {
         super::helpers::filter_records_by_time(records, &self.options)
     }
-
-    /// Extract source offset from record headers or fall back to record.offset.
-    fn extract_source_offset(&self, record: &BackupRecord) -> i64 {
-        record
-            .headers
-            .iter()
-            .filter(|h| h.key == crate::offset_headers::X_ORIGINAL_OFFSET)
-            .find_map(|h| decode_i64_header(h.value.as_deref()))
-            .unwrap_or(record.offset)
-    }
-
-    /// Extract source timestamp from record headers or fall back to record.timestamp.
-    #[allow(dead_code)]
-    fn extract_source_timestamp(&self, record: &BackupRecord) -> i64 {
-        record
-            .headers
-            .iter()
-            .filter(|h| h.key == crate::offset_headers::X_ORIGINAL_TIMESTAMP)
-            .find_map(|h| decode_i64_header(h.value.as_deref()))
-            .unwrap_or(record.timestamp)
-    }
 }
 
 /// Aborts tasks still running when dropped.
@@ -2775,20 +2755,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Decode an `x-original-*` header value.
-///
-/// The binary little-endian i64 the backup engine writes (8 bytes) is tried
-/// first; a decimal string is accepted for backwards compatibility. A null
-/// header value (`None`) decodes to `None` so callers fall back to the
-/// record's own offset/timestamp instead of misreading it as 0.
-fn decode_i64_header(value: Option<&[u8]>) -> Option<i64> {
-    let value = value?;
-    if let Ok(bytes) = <[u8; 8]>::try_from(value) {
-        return Some(i64::from_le_bytes(bytes));
-    }
-    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 /// Pattern matching for topic names.
@@ -3092,20 +3058,6 @@ mod tests {
         }
         assert_eq!(restore_config_hash(&a), restore_config_hash(&b));
         assert_eq!(restore_config_hash_0_23(&a), restore_config_hash_0_23(&b));
-    }
-
-    #[test]
-    fn decode_i64_header_handles_binary_string_and_null() {
-        assert_eq!(
-            decode_i64_header(Some(&12345i64.to_le_bytes())),
-            Some(12345)
-        );
-        assert_eq!(decode_i64_header(Some(b"12345")), Some(12345));
-        assert_eq!(decode_i64_header(Some(b"-7")), Some(-7));
-        assert_eq!(decode_i64_header(Some(b"")), None);
-        assert_eq!(decode_i64_header(Some(b"not-a-number")), None);
-        // Issue #155: a null header value is not 0 and must not panic.
-        assert_eq!(decode_i64_header(None), None);
     }
 
     #[test]

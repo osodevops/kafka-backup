@@ -656,6 +656,12 @@ archived with two extra headers appended after the record's own headers:
 | `x-original-timestamp` | source timestamp (epoch ms), little-endian `i64` | always |
 | `x-source-cluster` | `source_cluster_id`, UTF-8 | `source_cluster_id` is set |
 
+The values are **binary**, not text: a UI that shows headers as strings
+prints them as blank or as unreadable characters. Offset 5 is the 8 bytes
+`05 00 00 00 00 00 00 00`. To read one, decode it as a little-endian integer,
+for example `int.from_bytes(value, "little")` in Python; see the
+[restore guide](restore_guide.md#strategy-header-based) for Java.
+
 They are Phase 1 of the [three-phase restore](Three_Phase_Restore_Guide.md)
 and make `consumer_group_strategy: header-based` recovery possible. The
 trade-off is that an archived — and therefore a restored — record is not
@@ -1174,7 +1180,7 @@ Options specific to restore operations.
 | Option | Type | Required | Default | Description |
 |--------|------|----------|---------|-------------|
 | `dry_run` | bool | No | `false` | Simulate restore without writing |
-| `include_original_offset_header` | bool | No | `false` | Add `x-original-offset`, `x-original-timestamp` and `x-source-partition` headers to every record as it is produced (also implied by `consumer_group_strategy: header-based`) |
+| `include_original_offset_header` | bool | No | `false` | Set the `x-original-offset`, `x-original-timestamp` and `x-source-partition` headers ([binary values](#offset-tracking-headers)) on every record as it is produced, in place of the ones in the archive (also implied by `consumer_group_strategy: header-based`) |
 | `strip_offset_headers` | bool | No | `false` | Remove the headers kafka-backup added at backup time (`x-original-*`, `x-source-*`) before producing, for a header-for-header identical restore — see [Offset-tracking headers](#offset-tracking-headers) |
 | `dry_run_check_segments` | bool | No | `false` | `validate-restore`/dry-run: HEAD every segment in the window instead of only the oldest per partition (the default canary that catches lifecycle-rule expiry) |
 | `purge_topics` | bool | No | `false` | **Irreversible.** Advance every target partition's log-start-offset to its end-offset (`DeleteRecords`) before restoring, so the topic appears empty without being deleted (Strimzi-managed topics) |

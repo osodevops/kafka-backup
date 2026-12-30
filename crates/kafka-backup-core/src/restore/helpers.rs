@@ -119,39 +119,48 @@ pub(crate) fn strip_offset_headers(
         .collect()
 }
 
-/// Inject original-offset tracking headers into records.
+/// Set the original-offset tracking headers of the records.
 ///
-/// Adds `x-original-offset`, `x-original-timestamp`, and `x-source-partition`
-/// headers as binary little-endian i64/i32 values.
+/// Every record ends up with exactly one `x-original-offset`,
+/// `x-original-timestamp` and `x-source-partition` header, after its other
+/// headers, as binary little-endian i64/i32 values. Ones already in the
+/// archive are replaced: those the backup added have the same values, and
+/// those of a topic that was itself restored before the backup describe an
+/// older generation (issue #286).
 pub fn inject_offset_headers(
-    records: Vec<BackupRecord>,
+    mut records: Vec<BackupRecord>,
     source_partition: i32,
     options: &RestoreOptions,
 ) -> Vec<BackupRecord> {
-    if options.include_original_offset_header
-        || options.consumer_group_strategy == OffsetStrategy::HeaderBased
+    if !options.include_original_offset_header
+        && options.consumer_group_strategy != OffsetStrategy::HeaderBased
     {
-        records
-            .into_iter()
-            .map(|mut r| {
-                r.headers.push(RecordHeader {
-                    key: offset_headers::X_ORIGINAL_OFFSET.to_string(),
-                    value: Some(r.offset.to_le_bytes().to_vec()),
-                });
-                r.headers.push(RecordHeader {
-                    key: offset_headers::X_ORIGINAL_TIMESTAMP.to_string(),
-                    value: Some(r.timestamp.to_le_bytes().to_vec()),
-                });
-                r.headers.push(RecordHeader {
-                    key: offset_headers::X_SOURCE_PARTITION.to_string(),
-                    value: Some(source_partition.to_le_bytes().to_vec()),
-                });
-                r
-            })
-            .collect()
-    } else {
-        records
+        return records;
     }
+    for r in &mut records {
+        let tracking = [
+            (
+                offset_headers::X_ORIGINAL_OFFSET,
+                r.offset.to_le_bytes().to_vec(),
+            ),
+            (
+                offset_headers::X_ORIGINAL_TIMESTAMP,
+                r.timestamp.to_le_bytes().to_vec(),
+            ),
+            (
+                offset_headers::X_SOURCE_PARTITION,
+                source_partition.to_le_bytes().to_vec(),
+            ),
+        ];
+        r.headers
+            .retain(|h| tracking.iter().all(|(key, _)| h.key != *key));
+        r.headers
+            .extend(tracking.into_iter().map(|(key, value)| RecordHeader {
+                key: key.to_string(),
+                value: Some(value),
+            }));
+    }
+    records
 }
 
 /// Mark a segment as completed in the restore checkpoint.
@@ -630,6 +639,45 @@ mod tests {
             timestamp: 1_700_000_000_000,
             offset: 9,
         }
+    }
+
+    /// Issue #286: the archive already holds the backup's set (and, for a
+    /// topic that was restored before, an older one). The injected set
+    /// replaces them instead of being added after them.
+    #[test]
+    fn inject_offset_headers_replaces_the_archived_tracking_headers() {
+        let options = RestoreOptions {
+            include_original_offset_header: true,
+            ..RestoreOptions::default()
+        };
+        let mut record = archived_record();
+        record.headers.splice(
+            0..0,
+            [
+                header("x-original-offset", Some(&1i64.to_le_bytes())),
+                header("x-original-timestamp", None),
+                header("x-source-partition", Some(&7i32.to_le_bytes())),
+            ],
+        );
+
+        let out = inject_offset_headers(vec![record], 4, &options);
+
+        assert_eq!(
+            out[0].headers,
+            [
+                header("event-type", Some(b"created")),
+                header("trace-id", None),
+                header("X-Original-Offset", Some(b"user header, different case")),
+                // Not a header the restore writes: kept as archived.
+                header("x-source-cluster", Some(b"eu-prod")),
+                header("x-original-offset", Some(&9i64.to_le_bytes())),
+                header(
+                    "x-original-timestamp",
+                    Some(&1_700_000_000_000i64.to_le_bytes())
+                ),
+                header("x-source-partition", Some(&4i32.to_le_bytes())),
+            ]
+        );
     }
 
     /// Issue #154: `strip_offset_headers` drops exactly the headers

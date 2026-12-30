@@ -304,4 +304,23 @@ async fn test_default_backup_adds_offset_headers_and_strip_restores_them_verbati
             Some(&0i32.to_le_bytes()[..])
         );
     }
+
+    // 4. include_original_offset_header without strip (issue #286): the
+    //    injected set replaces the archived one, so the records are the same
+    //    as in 3.
+    restore_to(
+        &bs,
+        storage.path().to_path_buf(),
+        "issue-286-included",
+        RestoreOptions {
+            include_original_offset_header: true,
+            ..RestoreOptions::default()
+        },
+    )
+    .await;
+    let included = fetch_all(&client, "issue-286-included", RECORDS).await;
+    assert_eq!(included.len(), RECORDS);
+    for (want, got) in rebased.iter().zip(&included) {
+        assert_eq!(want.headers, got.headers, "offset {}", got.offset);
+    }
 }

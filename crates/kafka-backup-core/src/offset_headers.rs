@@ -8,9 +8,14 @@
 //!   record *as it is archived*. These are Phase 1 of the three-phase restore
 //!   and make header-based consumer offset recovery possible.
 //! * **Restore** (`restore.include_original_offset_header`, or
-//!   `consumer_group_strategy: header-based`) appends [`X_ORIGINAL_OFFSET`],
-//!   [`X_ORIGINAL_TIMESTAMP`] and [`X_SOURCE_PARTITION`] to every record *as
-//!   it is produced* to the target cluster.
+//!   `consumer_group_strategy: header-based`) sets [`X_ORIGINAL_OFFSET`],
+//!   [`X_ORIGINAL_TIMESTAMP`] and [`X_SOURCE_PARTITION`] on every record *as
+//!   it is produced* to the target cluster, in place of archived ones.
+//!
+//! The headers are for consumers. The restore itself never reads a record's
+//! source offset from them: a topic that was restored before it was backed up
+//! carries the headers of an older generation, and the archive stores the
+//! offset of every record.
 //!
 //! `restore.strip_offset_headers` removes all of [`ALL`] from archived
 //! records before they are produced, for restores that must be
