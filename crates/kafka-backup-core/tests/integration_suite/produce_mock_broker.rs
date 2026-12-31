@@ -30,9 +30,10 @@ use kafka_protocol::messages::metadata_response::{
 };
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::{
-    ApiKey, ApiVersionsResponse, BrokerId, DescribeConfigsResponse, FetchRequest, FetchResponse,
-    InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataResponse,
-    ProduceRequest, ProduceResponse, ProducerId, RequestHeader, ResponseHeader, TopicName,
+    ApiKey, ApiVersionsResponse, BrokerId, DescribeConfigsRequest, DescribeConfigsResponse,
+    FetchRequest, FetchResponse, InitProducerIdResponse, ListOffsetsRequest, ListOffsetsResponse,
+    MetadataResponse, ProduceRequest, ProduceResponse, ProducerId, RequestHeader, ResponseHeader,
+    TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::{
@@ -47,6 +48,7 @@ pub const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
 pub const INVALID_PRODUCER_EPOCH: i16 = 47;
 pub const UNKNOWN_PRODUCER_ID: i16 = 59;
 pub const CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
+pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 
 /// What the broker does with the next Produce request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,22 +379,34 @@ async fn serve(mut stream: TcpStream, addr: SocketAddr, state: Arc<Mutex<MockSta
                 response.encode(&mut out, version).unwrap();
             }
             ApiKey::DescribeConfigs => {
+                let request = DescribeConfigsRequest::decode(&mut body, version).unwrap();
                 let state = state.lock().unwrap();
-                let result = match state.max_message_bytes {
-                    Some(max) => DescribeConfigsResult::default()
-                        .with_resource_type(2)
-                        .with_resource_name(StrBytes::from_string(state.topic.clone()))
-                        .with_configs(vec![DescribeConfigsResourceResult::default()
-                            .with_name(StrBytes::from_static_str("max.message.bytes"))
-                            .with_value(Some(StrBytes::from_string(max.to_string())))
-                            .with_config_source(1)]),
-                    None => DescribeConfigsResult::default()
-                        .with_error_code(29)
-                        .with_resource_type(2)
-                        .with_resource_name(StrBytes::from_string(state.topic.clone())),
-                };
+                let results = request
+                    .resources
+                    .iter()
+                    .map(|resource| {
+                        let result = DescribeConfigsResult::default()
+                            .with_resource_type(resource.resource_type)
+                            .with_resource_name(resource.resource_name.clone());
+                        if resource.resource_name.as_str() != state.topic {
+                            // As Kafka 4.1 answers: no message.
+                            return result
+                                .with_error_code(UNKNOWN_TOPIC_OR_PARTITION)
+                                .with_error_message(Some(StrBytes::from_static_str("")));
+                        }
+                        match state.max_message_bytes {
+                            Some(max) => {
+                                result.with_configs(vec![DescribeConfigsResourceResult::default()
+                                    .with_name(StrBytes::from_static_str("max.message.bytes"))
+                                    .with_value(Some(StrBytes::from_string(max.to_string())))
+                                    .with_config_source(1)])
+                            }
+                            None => result.with_error_code(29),
+                        }
+                    })
+                    .collect();
                 DescribeConfigsResponse::default()
-                    .with_results(vec![result])
+                    .with_results(results)
                     .encode(&mut out, version)
                     .unwrap();
             }

@@ -1,6 +1,6 @@
 //! Restore engine orchestration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, Semaphore};
@@ -852,10 +852,14 @@ impl RestoreEngine {
         let producer = self.start_producer(&restore_options).await?;
 
         // Auto-create topics if configured
+        let mut missing_topics = BTreeSet::new();
         let newly_created_topics = if restore_options.create_topics {
             self.ensure_topics_exist(&topics_to_restore, &restore_options)
                 .await?
         } else {
+            missing_topics = self
+                .check_target_topics(&topics_to_restore, &restore_options)
+                .await?;
             HashSet::new()
         };
 
@@ -958,8 +962,14 @@ impl RestoreEngine {
                     self.telemetry.topic_completed();
                 }
                 Err(e) => {
-                    error!("Error restoring topic {}: {}", topic_backup.name, e);
-                    errors.push(format!("Topic {}: {}", topic_backup.name, e));
+                    let target = target_topic_name(&topic_backup, &restore_options);
+                    let hint = if missing_topics.contains(target) {
+                        format!(". Topic not found: {}", missing_topics_message([target]))
+                    } else {
+                        String::new()
+                    };
+                    error!("Error restoring topic {}: {}{}", topic_backup.name, e, hint);
+                    errors.push(format!("Topic {}: {}{}", topic_backup.name, e, hint));
                     self.metrics.record_error();
                     self.telemetry.record_error(&e);
 
@@ -1943,6 +1953,53 @@ impl RestoreEngine {
         Ok(missing_names)
     }
 
+    /// With `create_topics: false`: which target topics do not exist.
+    ///
+    /// Fails, before anything is changed, when one of them has captured
+    /// configuration to restore: reading its current configuration would fail
+    /// with an UNKNOWN_TOPIC_OR_PARTITION that explains nothing
+    /// (strimzi-backup-operator#88). The others fail one by one when they are
+    /// restored, or not at all when they have no records, so they are only
+    /// warned about here.
+    async fn check_target_topics(
+        &self,
+        topics_to_restore: &[TopicBackup],
+        options: &RestoreOptions,
+    ) -> Result<BTreeSet<String>> {
+        let router = self
+            .router
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| Error::Config("Router not initialized".to_string()))?;
+        let existing: HashSet<String> = router
+            .fetch_metadata(None)
+            .await?
+            .into_iter()
+            .map(|topic| topic.name)
+            .collect();
+        let absent: Vec<&TopicBackup> = topics_to_restore
+            .iter()
+            .filter(|topic| !existing.contains(target_topic_name(topic, options)))
+            .collect();
+        let missing: BTreeSet<String> = absent
+            .iter()
+            .map(|topic| target_topic_name(topic, options).to_string())
+            .collect();
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+
+        let message = missing_topics_message(missing.iter().map(String::as_str));
+        if options.restore_topic_configs
+            && absent.iter().any(|topic| !topic.configurations.is_empty())
+        {
+            return Err(Error::TopicNotFound(message));
+        }
+        warn!("Topic not found: {message}");
+        Ok(missing)
+    }
+
     /// Restore the captured topic configuration (plus `topic_config_overrides`)
     /// to the topics that get it: newly created ones, and existing ones under
     /// `existing_topic_config_policy: apply`. What the target does not take
@@ -2157,6 +2214,30 @@ impl RestoreEngine {
     }
 }
 
+/// The topic a backed-up topic is restored into.
+fn target_topic_name<'a>(topic: &'a TopicBackup, options: &'a RestoreOptions) -> &'a str {
+    options
+        .topic_mapping
+        .get(&topic.name)
+        .unwrap_or(&topic.name)
+}
+
+/// Names the missing target topics and what to do about them.
+fn missing_topics_message<'a>(topics: impl IntoIterator<Item = &'a str>) -> String {
+    const LISTED: usize = 20;
+    let topics: Vec<&str> = topics.into_iter().collect();
+    let more = match topics.len().saturating_sub(LISTED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "{}{more} on the target cluster. Set `create_topics: true` under `restore` to have the \
+         restore create missing topics, or create them first. A topic the client may not \
+         describe also counts as missing",
+        topics[..topics.len().min(LISTED)].join(", ")
+    )
+}
+
 /// UNKNOWN_TOPIC_OR_PARTITION (3): the broker does not know the partition
 /// (yet, for a topic created moments ago).
 fn is_unknown_topic_or_partition(error: &Error) -> bool {
@@ -2169,6 +2250,17 @@ fn is_unknown_topic_or_partition(error: &Error) -> bool {
 #[cfg(test)]
 mod new_topic_readiness_tests {
     use super::*;
+
+    #[test]
+    fn a_long_list_of_missing_topics_is_cut() {
+        let one = missing_topics_message(["orders"]);
+        assert!(one.starts_with("orders on the target cluster."), "{one}");
+
+        let names: Vec<String> = (0..25).map(|i| format!("t{i}")).collect();
+        let many = missing_topics_message(names.iter().map(String::as_str));
+        assert!(many.contains("t19 and 5 more on the target"), "{many}");
+        assert!(!many.contains("t20"), "{many}");
+    }
 
     #[test]
     fn only_unknown_topic_or_partition_is_waited_for() {
