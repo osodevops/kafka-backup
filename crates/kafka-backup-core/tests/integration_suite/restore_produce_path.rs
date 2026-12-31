@@ -710,3 +710,93 @@ async fn repartitioned_restore_rewrites_once_and_counts_acknowledged_records_onc
         "{encoded}"
     );
 }
+
+/// Give `TOPIC` in the backup a captured configuration, as a real backup of
+/// a topic with overrides has.
+fn capture_topic_config(storage_path: &Path, backup_id: &str) {
+    let path = storage_path.join(backup_id).join("manifest.json");
+    let mut manifest: BackupManifest =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest.topics[0]
+        .configurations
+        .insert("max.message.bytes".to_string(), "1048588".to_string());
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// strimzi-backup-operator#88: restoring into a cluster without the topic
+/// failed with "DescribeConfigs failed for 2/<topic>: error_code=3 message=",
+/// which does not say that the topic is missing or how to have it created.
+#[tokio::test]
+async fn a_missing_target_topic_is_named_with_the_option_that_creates_it() {
+    let broker = MockBroker::start("another-topic", 1).await;
+    let dir = TempDir::new().unwrap();
+    let source: Vec<BackupRecord> = (0..5).map(|i| record(i, 16, false)).collect();
+    write_backup(dir.path(), "missing", &HashMap::from([(0, source)]), 5).await;
+    capture_topic_config(dir.path(), "missing");
+
+    let options = RestoreOptions {
+        restore_topic_configs: true,
+        topic_mapping: HashMap::from([(TOPIC.to_string(), "orders-dr".to_string())]),
+        ..base_options()
+    };
+    let err = run(restore_config(
+        &broker.bootstrap(),
+        dir.path(),
+        "missing",
+        options,
+    ))
+    .await
+    .expect_err("the topic does not exist")
+    .to_string();
+
+    assert!(err.contains("orders-dr"), "{err}");
+    assert!(err.contains("create_topics: true"), "{err}");
+    assert!(!err.contains("error_code=3"), "{err}");
+    assert!(broker.attempts().is_empty(), "nothing is produced");
+}
+
+/// Without captured configuration the restore of that topic fails on its own
+/// (the other topics are still restored), and its error is as clear.
+#[tokio::test]
+async fn a_missing_topic_without_captured_config_has_the_same_hint() {
+    let broker = MockBroker::start("another-topic", 1).await;
+    let dir = TempDir::new().unwrap();
+    let source: Vec<BackupRecord> = (0..5).map(|i| record(i, 16, false)).collect();
+    write_backup(dir.path(), "missing2", &HashMap::from([(0, source)]), 5).await;
+
+    let err = run(restore_config(
+        &broker.bootstrap(),
+        dir.path(),
+        "missing2",
+        base_options(),
+    ))
+    .await
+    .expect_err("the topic does not exist")
+    .to_string();
+
+    assert!(err.contains(TOPIC), "{err}");
+    assert!(err.contains("create_topics: true"), "{err}");
+}
+
+/// The check does not get in the way of a topic that exists.
+#[tokio::test]
+async fn an_existing_topic_with_captured_config_is_restored_without_create_topics() {
+    let broker = MockBroker::start(TOPIC, 1).await;
+    let dir = TempDir::new().unwrap();
+    let source: Vec<BackupRecord> = (0..5).map(|i| record(i, 16, false)).collect();
+    write_backup(dir.path(), "present", &HashMap::from([(0, source)]), 5).await;
+    capture_topic_config(dir.path(), "present");
+
+    let report = run(restore_config(
+        &broker.bootstrap(),
+        dir.path(),
+        "present",
+        RestoreOptions {
+            restore_topic_configs: true,
+            ..base_options()
+        },
+    ))
+    .await
+    .expect("restore succeeds");
+    assert_eq!(report.records_restored, 5);
+}
